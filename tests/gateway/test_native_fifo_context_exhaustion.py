@@ -3,6 +3,7 @@ session the auto-reset creates; the exhausted turn is not replayed and a transpo
 re-homed message still dedupes. Real GatewayRunner, DiscordAdapter, SessionAuthority and drain over
 SQLite; the turn is a stand-in. Adapted from helix4u's #139673 headline test."""
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,12 @@ _REAL_SCHEDULE = SessionAuthority._schedule  # the fixture parks scheduling; rac
 
 @pytest_asyncio.fixture
 async def native(monkeypatch):
+    async with _native_gateway(monkeypatch) as gateway:
+        yield gateway
+
+
+@asynccontextmanager
+async def _native_gateway(monkeypatch):
     monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig())

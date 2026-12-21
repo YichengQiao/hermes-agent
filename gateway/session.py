@@ -13,12 +13,13 @@ import threading
 from pathlib import Path
 
 from datetime import datetime, timedelta
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Dict, List, Optional, Any
 
 from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
 from gateway.session_detached import detached_route_of
+from gateway.session_exhaustion import PendingRehome
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
@@ -562,6 +563,7 @@ class SessionEntry:
     # None means nobody toggled it (new, branched, reset, migrated, cron entries, and every conversation
     # boundary, ``_clear_session_boundary_security_state``), so the session's launch policy applies.
     yolo: Optional[bool] = None
+    pending_rehome: Optional[PendingRehome] = None
 
     # Fields (de)serialized verbatim, in wire order (``from_dict`` reads them with
     # ``data.get(name, <dataclass default>)``), split around the three ISO-datetime/token keys.
@@ -590,6 +592,8 @@ class SessionEntry:
         result["active_turn_token"] = self.active_turn_token
         result["active_turn_started_at"] = _iso(self.active_turn_started_at)
         result.update((name, getattr(self, name)) for name in self._RESET_FIELDS)
+        if self.pending_rehome:
+            result["pending_rehome"] = asdict(self.pending_rehome)
         if self.model_override:
             # Defence-in-depth against an unsanitized dict stored directly.
             result["model_override"] = sanitize_model_override(self.model_override)
@@ -643,6 +647,7 @@ class SessionEntry:
             active_turn_token=token, active_turn_started_at=started_at,
             model_override=sanitize_model_override(data.get("model_override")),
             prompt_pin=sanitize_prompt_pin(data.get("prompt_pin")),
+            pending_rehome=PendingRehome.parse(data.get("pending_rehome")),
             transport_profile=transport_profile if isinstance(transport_profile, str) and transport_profile else None,
             **plain,
         )
@@ -1364,7 +1369,8 @@ class SessionStore(
             entry = self._entries.get(session_key)
             return dict(entry.model_override) if entry and entry.model_override else None
 
-    def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
+    def reset_session(self, session_key: str, display_name: Optional[str] = None, *,
+                      rehome_from: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
         self._ensure_loaded()
         with self._lock:
@@ -1375,30 +1381,48 @@ class SessionStore(
             session_id = _new_session_id(now)
             local = bool(old_entry.origin and old_entry.origin.platform == Platform.LOCAL)
             if not local:
-                db_create_kwargs = self._session_create_kwargs(
-                    session_id=session_id, session_key=session_key, origin=old_entry.origin,
-                    source_value=old_entry.platform.value if old_entry.platform else "unknown",
-                    display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
-                )
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, session_id, now,
                     display_name=display_name if display_name is not None else old_entry.display_name,
                     is_fresh_reset=True,
+                    pending_rehome=PendingRehome(rehome_from, old_entry.session_id, session_id) if rehome_from else None,
                 )
         if local:
             from gateway.session_local_recovery import reset_local_session
             return reset_local_session(self, old_entry, session_id, now, display_name)
         try:
-            self._persist_routing_data(*save)
-            self._finish_route_transition(
-                session_key, end_session_id=old_entry.session_id, end_reason="session_reset",
-                create_kwargs=db_create_kwargs, origin=old_entry.origin,
-                display_name=new_entry.display_name, during=" during reset",
-            )
+            saved = self._persist_routing_data(*save)
+            if rehome_from and not saved:
+                from persistence.core.errors import StoreUnavailable
+                raise StoreUnavailable("Cannot move queued messages before the route is durable")
+            self.finish_session_reset(new_entry, old_entry.session_id, old_entry.display_name)
         finally:
             self._row_settled(session_id)
         self._announce_route(session_key, new_entry)
         return new_entry
+
+    def finish_session_reset(self, entry, previous, display_name):
+        create = self._session_create_kwargs(
+            session_id=entry.session_id, session_key=entry.session_key, origin=entry.origin,
+            source_value=entry.platform.value if entry.platform else "unknown",
+            display_name=display_name, parent_session_id=previous,
+        )
+        self._finish_route_transition(
+            entry.session_key, end_session_id=previous, end_reason="session_reset",
+            create_kwargs=create, origin=entry.origin, display_name=entry.display_name, during=" during reset",
+        )
+
+    def pending_rehomes(self):
+        self._ensure_loaded()
+        with self._lock:
+            return [entry for entry in self._entries.values() if entry.pending_rehome]
+
+    def clear_pending_rehome(self, entry):
+        with self._lock:
+            if self._entries.get(entry.session_key) is not entry:
+                return
+            entry.pending_rehome = None
+        self._save_entry(entry.session_key)
 
     def _replace_route_locked(self, session_key, old_entry, session_id, now, **fields):
         """Publish a fresh entry (inheriting origin/platform/chat_type); returns it with the routing

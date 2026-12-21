@@ -928,8 +928,8 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     runs ahead of them. /new and /stop cancel these rows instead (the user asked for a clean break);
     the exhausted turn itself is started, so it is never moved.
 
-    The rotation (sessions.json) and the move (one SQLite transaction) run in one worker step
-    ordered with native admissions, not atomically across the two stores: a redelivery that
+    The replacement route records any pending move so a restart can finish it. Both writes
+    run in one worker step ordered with native admissions: a redelivery that
     resolves the route to the fresh session commits after the move and dedupes onto the moved row,
     and one that reserved the old route before the rotation is retargeted at commit
     (``_admit_native_write``). Returns ``(entry, release)``. Until the caller runs ``release()``
@@ -958,8 +958,22 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
     moving = {}  # admission id -> request id of the old FIFO, for the view's hold (``fence``)
 
     def rotate_and_move():
-        moving.update((row.admission_id, row.request_id) for row in store.admissions.list(session_id=source_id))
-        entry = runner.session_store.reset_session(session_key)
+        moving.update((row.admission_id, row.request_id) for row in store.admissions.list(session_id=source_id)
+                      if row.status == 'queued' and row.principal_id.startswith('messaging:'))
+        try:
+            return replace_route()
+        except Exception:
+            # A storage error can leave this process alive. Don't let the detached drain cancel
+            # the originals or the replacement admit a retry under a second id before recovery.
+            entry = runner.session_store.lookup_by_session_key(session_key)
+            if moving and entry is not None and entry.session_id != old_session_id:
+                authority.failed_rehomes.update((source_id, entry.session_id))
+                logger.exception('Interrupted queue move on %s; restart the gateway to recover', session_key)
+            raise
+
+    def replace_route():
+        entry = runner.session_store.reset_session(
+            session_key, rehome_from=source_id if moving else None)
         if entry is None:
             return None, None, []
         new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
@@ -969,9 +983,15 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             store.sessions.create(NewSession(session_id=new.session_id, source=chat_source.platform.value))
         # An admission that reserved the old route before this rotation commits after it.
         authority.rotated_owners[old.session_id] = session_key
-        return entry, new, store.admissions.rehome_queued(
+        moved = store.admissions.rehome_queued(
             epoch=authority.epoch, old_session_id=old.session_id,
             new_session_id=new.session_id, principal_prefix='messaging:')
+        if moving and not moved and any(row.admission_id in moving and row.status == 'queued'
+                                        for row in store.admissions.list(session_id=source_id)):
+            raise AuthorityRefusal('unknown_execution')
+        if moving:
+            runner.session_store.clear_pending_rehome(entry)
+        return entry, new, moved
 
     async def fence(result):
         # In the write's own task step, before any later ordered admission schedules the fresh FIFO.

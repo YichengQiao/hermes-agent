@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from itertools import count
+import logging
 import sqlite3
 import threading
 import time
@@ -23,6 +24,7 @@ from gateway.session_contract import (
     SessionRef, Submission, SubscriptionSnapshot)
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_events import READ_THEN_LOCK_READS, Overtaken, SessionEvents
+from gateway.session_exhaustion import recover_queue_moves
 from gateway import session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
@@ -173,7 +175,6 @@ def _log_drain_failure(task):
     """A dead pump is the one failure this module must never swallow."""
     if task.cancelled() or task.exception() is None:
         return
-    import logging
     logging.getLogger(__name__).error('Session drain task died: %r', task.exception())
 
 
@@ -274,6 +275,7 @@ class SessionAuthority:
         # Logical owner rotated away by the exhaustion auto-reset -> its session key: an admission
         # that reserved it before the rotation commits on that key's current route instead.
         self.rotated_owners = {}
+        self.failed_rehomes = set()  # both ends of an interrupted move, until restart
         # Route key -> [lock, holder + waiters] of the native admissions in flight (``_route_turn``, ``keyed_turn``).
         self._route_turns = {}
         # Per route: (number of stops/resets, last fence's order relative to relay arrivals). Kept
@@ -632,7 +634,6 @@ class SessionAuthority:
         """All reads of ``_publish_pending`` or ``publish_local_session_info`` were overtaken by durable
         frames (e.g. rapid tool events): never paint a known-stale snapshot, and schedule one coalesced
         single-flight fresh retry on the owner loop."""
-        import logging
         logging.getLogger(__name__).warning(
             'Snapshot publish for %s overtaken %d times; scheduling fresh publish',
             ref.session_id, READ_THEN_LOCK_READS)
@@ -917,6 +918,8 @@ class SessionAuthority:
             with self._raw_lock:
                 self._raw_publishing += 1
         try:
+            if session_id in self.failed_rehomes:
+                raise AuthorityRefusal('storage_unavailable')
             payload = reconcile_native_retry(store, principal_id=principal_id, session_id=session_id,
                                              request_id=request_id, payload=payload, raw=raw)
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
@@ -1151,7 +1154,6 @@ class SessionAuthority:
             store.admissions.record_retired_media(admission_media_references({'attachments_v1': {'media': media}}))
             collect_retired_media(store, store.scope.profile_dir)
         except Exception:
-            import logging
             logging.getLogger(__name__).exception(
                 'Releasing refused attachments of request %s failed', request.request_id)
 
@@ -1746,7 +1748,6 @@ class SessionAuthority:
                             refusing = None
                             if refused:
                                 continue
-                    import logging
                     from gateway.session_local_recovery import _refused_check
                     logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, _refused_check(exc))
                     self._pause(ref, exc.reason)
@@ -1765,7 +1766,6 @@ class SessionAuthority:
                     # warn once per outage (subsequent attempts log at DEBUG).
                     from gateway.session_settlement_recovery import _FULL_DISK_RETRY_MAX_S, _next_disk_full_wait
                     disk_backoff = _next_disk_full_wait(disk_backoff)
-                    import logging
                     if disk_full_warned:
                         logging.getLogger(__name__).debug(
                             'Session %s still waiting on a full disk; retrying in %.1fs',
@@ -1778,7 +1778,6 @@ class SessionAuthority:
                     await asyncio.sleep(disk_backoff)
                     continue
                 backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)
-                import logging
                 logging.getLogger(__name__).warning(
                     'Session %s claim deferred by storage (%r); retrying in %.1fs', ref.session_id, exc, backoff)
                 await asyncio.sleep(backoff)
@@ -1836,13 +1835,15 @@ class SessionAuthority:
             self._pause(ref, 'unknown_execution')
             raise
         except Exception:
-            import logging
             logging.getLogger(__name__).exception('Admitted turn %s failed', row['admission_id'])
             return 'The admitted turn failed.', 'failed'
 
     async def _drain(self, ref):
         live = self.sessions[ref.session_id]
         while True:
+            if ref.session_id in self.failed_rehomes:
+                self._pause(ref, 'storage_unavailable')
+                return
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:
                 return
@@ -1886,7 +1887,6 @@ class SessionAuthority:
             try:
                 await reset()
             except Exception:
-                import logging
                 logging.getLogger(__name__).exception('Deferred auto-reset of %s failed', route)
 
     async def _resolve_settled_waiter(self, admission_id, response):
@@ -1915,7 +1915,6 @@ def backfill_legacy_session_owners(store):
     and never overwrites an owner, so every start runs it. A store outside the profile tree has
     no derivable owner and keeps NULL. *store* is the profile's storage interface handle.
     """
-    import logging
     from persistence_assembly import store_location
     stamp = store.sessions.store_owner()
     if not stamp:
@@ -1935,7 +1934,6 @@ def backfill_compression_created_sources(store):
     """List conversations compressed before write-time stamping under their surface again: a chain
     root without a created_source takes its nearest stamped continuation's. Idempotent and never
     overwrites a known value, so every start runs it, like the owner backfill above."""
-    import logging
     from persistence_assembly import store_location
     try:
         stamped = store.lineage.stamp_legacy_compression_chains()
@@ -1965,9 +1963,8 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     epoch = await persistence.aio.runtime.begin_epoch(instance_id=instance_id)
     from gateway.session_prompt_restore import reconcile_owner_prompts
     await asyncio.to_thread(reconcile_owner_prompts, persistence, epoch)  # no earlier owner's consent survives
-    # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
+    await asyncio.to_thread(recover_queue_moves, runner.session_store, persistence, epoch)
     await persistence.aio.admissions.recover(epoch=epoch)
-    # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     # Calls release_admission_media (file stat/delete), so keep it off the shared store pool.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, persistence, epoch)

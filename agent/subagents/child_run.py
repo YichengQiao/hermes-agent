@@ -632,9 +632,21 @@ def _merge_late_steer(result: dict[str, Any], subagent_id: Optional[str], child:
 @dataclass
 class _SchemaOutcome:
     schema: Optional[dict[str, Any]]
-    valid: Optional[bool]
+    valid: Optional[bool]  # None when no schema was requested or no answer was available to validate.
     errors: list[str]
     retries: int
+
+
+def _schema_answer(result: dict[str, Any]) -> Optional[str]:
+    """Only an answer can be corrected or replace a previous answer."""
+    if result.get("failed") or result.get("error") or result.get("interrupted"):
+        return None
+    # The turn explainer can replace "(empty)" with localized advice to retry.
+    if result.get("turn_exit_reason") == "empty_response_exhausted":
+        return None
+    text = result.get("final_response") or ""
+    return text if text.strip() not in ("", "(empty)") else None
+
 
 def _validate_child_output_schema(
     child: Any, result: dict[str, Any], task_index: int, child_task_id: str, relay_child_text: Any
@@ -645,9 +657,11 @@ def _validate_child_output_schema(
     if not isinstance(_output_schema, dict):
         return _SchemaOutcome(_output_schema, None, [], 0)
     from agent.subagents.output_schema import append_output_contract, build_retry_message, validate_output
-    _first_text = result.get("final_response") or ""
+    _first_text = _schema_answer(result)
+    if _first_text is None:
+        return _SchemaOutcome(_output_schema, None, [], 0)
     _schema_valid, _schema_errors = validate_output(_first_text, _output_schema)
-    if _schema_valid or not _first_text.strip() or result.get("interrupted", False):
+    if _schema_valid:
         return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 0)
 
     # Exactly one retry turn, continuing the child's conversation. The contract is pasted again:
@@ -671,9 +685,6 @@ def _validate_child_output_schema(
     except Exception as _retry_exc:
         logger.warning("Subagent %d schema-retry turn failed: %s", task_index, _retry_exc)
     if isinstance(_retry_result, dict):
-        _retry_text = _retry_result.get("final_response") or ""
-        if _retry_text.strip():
-            result["final_response"] = _retry_text
         try:
             result["api_calls"] = int(result.get("api_calls", 0) or 0) + int(_retry_result.get("api_calls", 0) or 0)
         except (TypeError, ValueError):
@@ -690,7 +701,10 @@ def _validate_child_output_schema(
             if _start < len(_history) and _retry_messages[:len(_history)] == _history:
                 _start = len(_history)
             result["messages"] = _history + _retry_messages[_start:]
-        _schema_valid, _schema_errors = validate_output(_retry_text, _output_schema)
+        _retry_text = _schema_answer(_retry_result)
+        if _retry_text is not None:
+            result["final_response"] = _retry_text
+            _schema_valid, _schema_errors = validate_output(_retry_text, _output_schema)
     return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 1)
 
 def _build_tool_trace(messages: Any) -> list[dict[str, Any]]:
@@ -784,7 +798,7 @@ def _build_result_entry(
             status = exit_reason = "timeout"
             interrupt_note = (f"Subagent stopped making progress — no activity for {stale_after:g}s "
                               "(heartbeat stale threshold); it was stopped.")
-    elif result.get("failed") or result.get("error"):
+    elif result.get("failed") or result.get("error") or (isinstance(schema.schema, dict) and schema.valid is None):
         # The loop returns the error text as final_response, which would otherwise read as "completed". Never report a
         # provider rejection as "max_iterations" — that is only truthful for real budget exhaustion.
         status, exit_reason = "failed", "error"

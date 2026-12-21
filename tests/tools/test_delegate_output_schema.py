@@ -16,6 +16,8 @@ import json
 import threading
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 from agent.subagents.spawn import (
     _run_single_child,
@@ -185,7 +187,56 @@ def test_child_trace_counts_occurrences_not_replayed_rows_or_provider_ids():
     assert [entry.get("status") for entry in trace] == ["error", "ok"]
 
 
+class _ResultChild(_StubChild):
+    _delegate_output_schema = ADDRESS_SCHEMA
+
+    def run_conversation(self, user_message, **kwargs):
+        self.calls.append(user_message)
+        return {"completed": True, "api_calls": 1, "messages": [], **self.responses.pop(0)}
+
+
 class TestRunSingleChildSchemaValidation:
+    @pytest.mark.parametrize("flags", [{"failed": True}, {"error": "HTTP 429"}, {"interrupted": True}])
+    def test_diagnostic_with_matching_json_is_not_an_answer(self, flags):
+        child = _ResultChild([{"final_response": 'Rejected input: {"city":"Berlin"}', **flags}])
+        entry = _run(child)
+        assert len(child.calls) == 1
+        assert entry["status"] == ("interrupted" if "interrupted" in flags else "failed")
+        assert entry["schema_valid"] is False
+        assert "schema_note" not in entry
+
+    @pytest.mark.parametrize("terminal", [
+        {"failed": True, "final_response": "Provider rejected the request"},
+        {"error": "HTTP 429", "final_response": '{"city":"Berlin"}'},
+        {"interrupted": True, "final_response": "Stopped"},
+        {"final_response": " (empty) "},
+        {"final_response": "  "},
+        {},
+    ])
+    def test_unsuccessful_correction_keeps_answer_but_counts_work(self, terminal):
+        partial = '{"zip":"10115"}'
+        call = {"id": "a", "function": {"name": "lookup"}}
+        child = _ResultChild([
+            {"final_response": partial},
+            {**terminal, "messages": [
+                {"role": "assistant", "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "a", "content": "Berlin"},
+            ]},
+        ])
+        entry = _run(child)
+        assert entry["summary"] == partial
+        assert entry["schema_valid"] is False
+        assert entry["schema_errors"] == validate_output(partial, ADDRESS_SCHEMA)[1]
+        assert entry["schema_retries"] == 1
+        assert entry["api_calls"] == 2
+        assert [row["tool"] for row in entry["tool_trace"]] == ["lookup"]
+
+    def test_budget_exhaustion_with_an_answer_is_still_validated(self):
+        child = _ResultChild([{"completed": False, "final_response": '{"city":"Berlin"}'}])
+        entry = _run(child)
+        assert entry["exit_reason"] == "max_iterations"
+        assert entry["schema_valid"] is True
+
     def test_valid_first_try_no_retry(self):
         child = _StubChild(['{"city": "Berlin"}'])
         child._delegate_output_schema = ADDRESS_SCHEMA

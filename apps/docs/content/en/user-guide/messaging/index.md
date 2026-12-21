@@ -362,7 +362,7 @@ Semantics are honest at-least-once:
   attempt or re-running the agent. Retries retain the original agent, chat
   and thread. When retrying the whole reply, a recovery notice warns that
   earlier chunks may already have arrived.
-- For **split Telegram MarkdownV2 replies**, the ledger saves the remaining
+- For **split Telegram replies** (MarkdownV2 or rich messages), the ledger saves the remaining
   parts when Telegram confirms the earlier ones and the adapter identifies
   which parts to retry. Recovery continues from the first outstanding part,
   even after a restart. An interrupted send with an unknown outcome still

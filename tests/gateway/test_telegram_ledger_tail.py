@@ -1,5 +1,7 @@
 """Split finals advance through ledger recovery without replaying the visible head (#171240)."""
+import re
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -10,6 +12,7 @@ from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.platforms.split_delivery import send_claimed, split_checkpoint
 from tests.gateway import test_delivery_ledger as ledger
+from tests.gateway.test_telegram_rich_oversized_parts import _details_content, _make_adapter
 from tests.gateway.test_telegram_split_send_flood import _FloodError, _adapter, _three_chunk_text
 
 
@@ -79,6 +82,66 @@ async def test_recover_split_final_after_later_chunk_fails(monkeypatch, recovery
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["rich", "legacy", "legacy-interrupted"])
+async def test_rich_reply_restarts_after_the_last_confirmed_part(monkeypatch, recovery):
+    error = pytest.importorskip("telegram.error")
+    monkeypatch.setattr("gateway.platforms.base.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr(dl, "_owner_stamp", lambda: (123, 456))
+    content = _details_content(blocks=3, body_lines=480)
+    shown = []
+
+    async def send_part(method, api_kwargs):
+        assert method == "sendRichMessage"
+        if shown and offline:
+            raise error.NetworkError("Cannot connect to host api.telegram.org")
+        shown.append(api_kwargs["rich_message"]["markdown"])
+        return SimpleNamespace(message_id=700 + len(shown))
+
+    offline = True
+    adapter = _make_adapter()
+    adapter._bot.do_api_request.side_effect = send_part
+    event = MessageEvent(text="report", message_id="101", source=adapter.build_source(
+        chat_id="4242", chat_type="dm", user_id="4242"))
+    result, _ = await adapter.send_final_ledgered(event, "agent:main:telegram:dm:4242", content, {}, reply_to="101")
+    assert not result.success and len(shown) == 1 and result.raw_response["undelivered_rich_parts"]
+    adapter._bot.send_message.assert_not_awaited()
+
+    monkeypatch.setattr(dl, "_owner_alive", lambda *args: False)
+    claims = dl.sweep_recoverable(now=time.time() + 90)
+    assert len(claims) == 1
+    offline = False
+    fresh = _make_adapter({"rich_messages": recovery == "rich"})
+    fresh._bot.do_api_request.side_effect = send_part
+    legacy = []
+
+    async def send_chunk(text, **kwargs):
+        if recovery == "legacy-interrupted" and len(legacy) == 1 and interrupted:
+            raise error.NetworkError("Internal Server Error")
+        legacy.append(text)
+        return SimpleNamespace(message_id=800 + len(legacy))
+
+    interrupted = True
+    fresh._bot.send_message.side_effect = send_chunk
+    runner = ledger.TestGatewayRedeliverySweep._runner()
+    runner.adapters = {Platform.TELEGRAM: fresh}
+    runner._arm_flood_timers_for_waiting_rows = AsyncMock()
+    if recovery == "legacy-interrupted":
+        assert await runner._redeliver_claimed_obligations(claims) == 0
+        assert len(legacy) == 1
+        interrupted = False
+        claims = dl.sweep_failed_for_runtime("telegram", now=time.time() + 300)
+    assert await runner._redeliver_claimed_obligations(claims) == 1
+    if recovery == "rich":
+        fresh._bot.send_message.assert_not_awaited()
+    else:
+        fresh._bot.do_api_request.assert_not_awaited()
+        shown.extend(legacy)
+    # Compare all row numbers in order across both transports, ignoring MarkdownV2 escaping.
+    actual = re.findall(r"row \d+-\d+:", "\n".join(shown).replace("\\", ""))
+    assert actual == re.findall(r"row \d+-\d+:", content)
+
+
+@pytest.mark.asyncio
 async def test_ambiguous_or_incompatible_recovery_keeps_the_marked_full_send():
     adapter = _adapter(AsyncMock())
     raw = dict(partial_overflow=True, delivered_chunks=1, total_chunks=2,
@@ -86,6 +149,11 @@ async def test_ambiguous_or_incompatible_recovery_keeps_the_marked_full_send():
     failed = SendResult(success=False, raw_response=raw)
     checkpoint = split_checkpoint(adapter, failed, None)
     assert checkpoint
+    raw["undelivered_rich_parts"] = ["other tail"]
+    assert split_checkpoint(adapter, failed, None) is None
+    del raw["undelivered_chunks"]
+    rich_checkpoint = split_checkpoint(adapter, failed, None)
+    assert rich_checkpoint
     raw["delivery_uncertain"] = True
     assert split_checkpoint(adapter, failed, None) is None
     other = MagicMock()
@@ -95,6 +163,8 @@ async def test_ambiguous_or_incompatible_recovery_keeps_the_marked_full_send():
     await send_claimed(other, row, marked, None)
     other.send.assert_awaited_once_with(chat_id="4242", content=marked, metadata=None)
     adapter._send_path_degraded = True
-    delayed = await send_claimed(adapter, row, marked, None)
-    assert delayed.error == "send_path_degraded" and delayed.split_resume == checkpoint
+    for saved in (checkpoint, rich_checkpoint):
+        delayed = await send_claimed(adapter, dict(row, split_resume=saved), marked, None)
+        assert delayed.error == "send_path_degraded" and delayed.split_resume == saved
+    adapter._bot.do_api_request.assert_not_called()
     adapter._bot.send_message.assert_not_awaited()

@@ -3483,10 +3483,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
         """Continue the message-id sequence with only the known unsent chunks, once connected."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        if raw.get("undelivered_rich_parts") and self._bot:  # a rich part that never left: resend it rich
+        if not self._bot or getattr(self, "_send_path_degraded", False):
+            return None
+        if raw.get("undelivered_rich_parts"):
             return await resume_rich_parts(self, chat_id, result, metadata)
-        undelivered = raw.get("undelivered_chunks") or raw.get("unattempted_chunks")
-        if not undelivered or not self._bot or getattr(self, "_send_path_degraded", False):
+        if not (undelivered := raw.get("undelivered_chunks") or raw.get("unattempted_chunks")):
             return None
         delivered = list(raw.get("delivered_message_ids") or ())
         prior = len(delivered)

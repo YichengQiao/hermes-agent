@@ -42,7 +42,7 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
                     len(text_content), event.source.chat_id)
         if obligation_id is not None:
             await adapter._release_turn_marker(event)  # the ledger now owns the crash recovery
-        resume = obligation_id is not None and getattr(type(delivery_adapter), "SPLIT_RESUME_FORMAT", None)
+        resume = obligation_id is not None and getattr(type(delivery_adapter), "SPLIT_RESUME_FORMATS", None)
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata,
             **({"ledgered": True} if resume else {}))

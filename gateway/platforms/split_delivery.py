@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 
 @dataclass(frozen=True)
 class SplitResume:
-    # Only the adapter that understands this wire format can send these already formatted chunks.
+    # The format distinguishes rendered chunks from source blocks that still need rendering.
     format: str
     delivered_ids: tuple[str, ...]
     chunks: tuple[str, ...]
@@ -16,10 +16,12 @@ class SplitResume:
 
     @classmethod
     def read(cls, adapter, data):
-        if not isinstance(data, dict) or data.get("format") != getattr(type(adapter), "SPLIT_RESUME_FORMAT", None):
+        if not isinstance(data, dict) or not isinstance(data.get("format"), str):
             return None
         ids, chunks, anchor = data.get("delivered_ids"), data.get("chunks"), data.get("reply_to")
-        if not isinstance(data.get("format"), str) or (anchor is not None and not isinstance(anchor, str)):
+        if data["format"] not in getattr(type(adapter), "SPLIT_RESUME_FORMATS", {}):
+            return None
+        if anchor is not None and not isinstance(anchor, str):
             return None
         for items in (ids, chunks):
             if not isinstance(items, (tuple, list)) or not items or not all(isinstance(s, str) and s for s in items):
@@ -37,9 +39,14 @@ def split_checkpoint(adapter, result, reply_to, metadata=None):
     raw = getattr(result, "raw_response", None)
     if not isinstance(raw, dict) or not raw.get("partial_overflow") or raw.get("delivery_uncertain"):
         return None
+    formats = getattr(type(adapter), "SPLIT_RESUME_FORMATS", {})
+    tails = [(fmt, raw[key]) for fmt, key in formats.items() if raw.get(key)]
+    if len(tails) != 1:
+        return None
+    fmt, chunks = tails[0]
     saved = SplitResume.read(adapter, dict(
-        format=getattr(type(adapter), "SPLIT_RESUME_FORMAT", None), reply_to=reply_to, routing=metadata or {},
-        delivered_ids=raw.get("delivered_message_ids"), chunks=raw.get("undelivered_chunks")))
+        format=fmt, reply_to=reply_to, routing=metadata or {},
+        delivered_ids=raw.get("delivered_message_ids"), chunks=chunks))
     if saved is None or len(saved.delivered_ids) != raw.get("delivered_chunks"):
         return None
     if len(saved.delivered_ids) + len(saved.chunks) != raw.get("total_chunks"):
@@ -48,7 +55,7 @@ def split_checkpoint(adapter, result, reply_to, metadata=None):
 
 
 async def send_claimed(adapter, row, content, metadata):
-    """Resume a known tail without reformatting it. Otherwise keep the marked full resend."""
+    """Restore the adapter's original partial-send shape or keep the marked full resend."""
     from gateway.platforms.base import SendResult
 
     saved = None
@@ -59,7 +66,7 @@ async def send_claimed(adapter, row, content, metadata):
             pass  # unreadable old checkpoint: same policy as an unknown delivery
     if saved is not None:
         previous = SendResult(success=False, raw_response={
-            "partial_overflow": True, "undelivered_chunks": saved.chunks,
+            "partial_overflow": True, type(adapter).SPLIT_RESUME_FORMATS[saved.format]: saved.chunks,
             "delivered_message_ids": saved.delivered_ids, "delivered_chunks": len(saved.delivered_ids),
             "total_chunks": len(saved.delivered_ids) + len(saved.chunks)})
         route = {**(metadata or {}), **saved.routing}

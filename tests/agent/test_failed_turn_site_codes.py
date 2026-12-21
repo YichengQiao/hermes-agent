@@ -4,6 +4,7 @@ lets the desktop card pick a code-specific action instead of a blind Retry.
 """
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -135,11 +136,12 @@ def test_empty_response_exhaustion_has_one_text_everywhere():
     assert EMPTY_RESPONSE_EXPLANATION.format(model="llama3") in text
 
 
-def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", "/srv/hermes-profile")
+def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch, tmp_path):
+    profile = Path(tmp_path.anchor) / "srv" / "hermes-profile"
+    monkeypatch.setenv("HERMES_HOME", str(profile))
     text = TurnExplainersMixin._format_turn_completion_explanation("session_persistence_failed", "replaced")
     assert "hermes gateway stop" in text and "hermes doctor" in text
-    assert "~/.hermes" not in text and "/srv/hermes-profile" in text
+    assert "~/.hermes" not in text and str(profile) in text
     assert "manifest" not in text  # the runbook stays in logger.error at hermes_state
 
 

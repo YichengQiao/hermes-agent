@@ -192,3 +192,31 @@ async def test_a_terminal_receipt_finishes_the_reply_like_message_complete():
     assert chunks[1].message_id and chunks[1].message_id != chunks[2].message_id
     closed = [u for u in sent if u.session_update == 'tool_call_update']
     assert [(u.tool_call_id, u.status) for u in closed] == [('c1', 'failed')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('streamed, remainder', [
+    ('\n\nAnswer.', '\n\nmodel-x'),
+    ('Answer. ', '\n\nmodel-x'),
+    ('\n\nAnswer. \n', '\n\nmodel-x'),
+    ('\n\nAns', 'wer.\n\nmodel-x'),
+    ('\n\nAnswer.\n', '\nmodel-x'),
+])
+async def test_runtime_footer_appends_once_after_a_streamed_answer(streamed, remainder):
+    from gateway.runtime_footer import FooteredReply
+
+    editor = agent()
+    await project(editor, 'message.delta', {'text': streamed})
+    final = FooteredReply('Answer.', 'model-x')
+    await project(editor, 'message.complete', {'outcome': 'completed', 'text': str(final)})
+    first, last = updates(editor)
+    assert first.message_id and last.message_id == first.message_id
+    assert [first.content.text, last.content.text] == [streamed, remainder]
+
+
+@pytest.mark.asyncio
+async def test_a_rewrite_that_only_shares_a_word_fragment_still_reaches_the_editor():
+    editor = agent()
+    await project(editor, 'message.delta', {'text': '\n\nPlan '})
+    await project(editor, 'message.complete', {'outcome': 'completed', 'text': 'Planet Earth'})
+    assert [u.content.text for u in updates(editor)] == ['\n\nPlan ', '\n\nPlanet Earth']

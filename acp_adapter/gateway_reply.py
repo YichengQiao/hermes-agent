@@ -16,6 +16,23 @@ def _text(payload):
     return text if isinstance(text, str) else ""
 
 
+def _live_remainder(text: str, streamed: str) -> str:
+    """Keep an exact prefix first, including any part of the footer separator already sent."""
+    # The first delta after a tool has a paragraph break. The settled answer is stripped
+    # before the gateway appends its footer, so the two may differ at either end.
+    for prefix in (streamed, streamed.lstrip()):
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    body = streamed.strip()
+    if text.strip() == body:
+        return ""
+    # Only forgive a lost trailing space at a paragraph boundary. "Plan " and "Planet"
+    # can be different answers, in which case the editor needs the complete rewrite.
+    if body and text.startswith(body + "\n\n"):
+        return text[len(body):]
+    return "\n\n" + text
+
+
 class GatewayReplyMixin:
     async def _project_tool(self, kind, sid, editor_id, aid, payload):
         """``tool.start`` / ``tool.complete`` as the in-process callbacks projected them (#134889 ACP-15)."""
@@ -120,13 +137,10 @@ class GatewayReplyMixin:
             from hermes_cli.gateway_replay_gap import owed_reply
             # An interim after the gap closed the cut segment and may already have shown the whole reply.
             return "" if not cut and text.strip() in segments else owed_reply(cut, text)
-        if text.startswith(streamed):
-            remainder = text[len(streamed):]
-            # An unstreamed final the owner already published as an interim segment.
-            return "" if not streamed and text.strip() in {s.strip() for s in shown} else remainder
-        if text.strip() == streamed.strip():
-            return ""
-        return "\n\n" + text
+        # An unstreamed final the owner already published as an interim segment.
+        if not streamed:
+            return "" if text.strip() in segments else text
+        return _live_remainder(text, streamed)
 
     async def _close_card(self, editor_id, tool_call, options, response):
         """The editor shows a permission request's ``tool_call`` as a pending bubble; once it is answered,

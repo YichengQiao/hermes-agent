@@ -5,9 +5,8 @@ RAW agent markdown so tables, task lists, etc. render natively. The legacy
 MarkdownV2 ``send_message`` path stays as the fallback for unsupported /
 oversized content and for transports that lack the endpoint.
 
-The ``telegram`` package is mocked by ``tests/gateway/conftest.py``
-(:func:`_ensure_telegram_mock`), so these tests construct a real
-``TelegramAdapter`` and wire a mock bot.
+These tests wire a mock bot to a real ``TelegramAdapter``. When the SDK is
+absent, ``tests/gateway/conftest.py`` supplies the Telegram types.
 """
 
 import asyncio
@@ -405,6 +404,18 @@ async def test_rich_transport_error_redacts_bot_token_even_when_redaction_disabl
     adapter._bot.send_message.assert_not_called()
 
 
+def _assert_redacted_bad_request(error, token, result, caplog):
+    # PTB strips "Bad Request: " and capitalizes the rest, lowercasing the method
+    # and the token. The fallback exception keeps both in their original case.
+    method = str(error).rsplit("/", 1)[-1]
+    assert result.success is False
+    assert result.error is not None
+    for text in (result.error, caplog.text):
+        assert token.casefold() not in text.casefold()
+        assert f"bot123456789:***/{method}" in text
+    assert not any(record.exc_info for record in caplog.records if "bot123456789:" in record.getMessage())
+
+
 @pytest.mark.asyncio
 async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch, caplog):
     from agent import redact
@@ -412,21 +423,13 @@ async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch
     monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
     adapter = _make_adapter({"rich_messages": False})
-    adapter._bot.send_message = AsyncMock(
-        side_effect=BadRequest(
-            f"Bad Request: https://api.telegram.org/bot{token}/sendMessage"
-        )
-    )
+    error = BadRequest(f"Bad Request: https://api.telegram.org/bot{token}/sendMessage")
+    adapter._bot.send_message = AsyncMock(side_effect=error)
 
     with caplog.at_level(logging.ERROR):
         result = await adapter.send("12345", "Plain legacy content.")
 
-    assert result.success is False
-    assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/sendMessage" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/sendMessage" in caplog.text
+    _assert_redacted_bad_request(error, token, result, caplog)
     adapter._bot.do_api_request.assert_not_called()
 
 
@@ -817,23 +820,15 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
     monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
     adapter = _make_adapter()
-    adapter._bot.edit_message_text = AsyncMock(
-        side_effect=BadRequest(
-            f"Bad Request: https://api.telegram.org/bot{token}/editMessageText"
-        )
-    )
+    error = BadRequest(f"Bad Request: https://api.telegram.org/bot{token}/editMessageText")
+    adapter._bot.edit_message_text = AsyncMock(side_effect=error)
 
     with caplog.at_level(logging.WARNING):
         result = await adapter.edit_message(
             "12345", "555", "Just a normal answer.", finalize=True,
         )
 
-    assert result.success is False
-    assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/editMessageText" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/editMessageText" in caplog.text
+    _assert_redacted_bad_request(error, token, result, caplog)
 
 
 # --------------------------------------------------------------------------

@@ -86,16 +86,15 @@ def _show_edit(msg: dict[str, Any]) -> None:
         msg["display_metadata"] = metadata or None
 
 
-def _reply_sources(conn, session_id: str, msg: dict[str, Any], run: list[int], by_id: dict,
+def _reply_sources(conn, session_id: str, msg: dict[str, Any], rows: list[Any], uids: list[str],
                    rewind_ids: list[int]) -> list[int]:
     from persistence.sqlite.conversation._store.messages import _decode_content
+    from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
 
-    source = by_id.get(run[0])
-    uid = message_uid_or_none(msg)
-    if source is None or not uid:
+    source = rows[0]
+    if msg.get("_row_id") is not None and msg["_row_id"] != source["id"]:
         return []
-    uids = [uid, *msg[ABSORBED_MESSAGE_UIDS]]
-    if uids == _reply_uids(source):
+    if len(rows) == 1 and uids == _reply_uids(source):
         # The caller may still hold the inactive absorbed IDs after stamp_live. The
         # active join now owns the full UID sequence. Verify the originals against
         # its stored text *before* replacing it with a possibly edited version.
@@ -111,9 +110,8 @@ def _reply_sources(conn, session_id: str, msg: dict[str, Any], run: list[int], b
             return []
         return originals
 
-    if len(run) < 2 or not all(i in by_id for i in run) or run != sorted(set(run)):
+    if len(rows) < 2 or (msg.get(ABSORBED_ROW_IDS) and list(msg[ABSORBED_ROW_IDS]) != [r["id"] for r in rows[1:]]):
         return []
-    rows = [by_id[i] for i in run]
     if not _matches_repaired_replies(msg.get("content"), uids, rows):
         return []
     # A later notification may extend a join that was already carried once.
@@ -128,26 +126,32 @@ def prepare_repaired_replies(conn, session_id: str, messages: list[dict[str, Any
     Leaving the originals at their old IDs puts the answers before a carried question.
     The copies are archived display rows, never active model input.
     """
-    from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
-
     if tail_count <= 0:
         return {}
-    candidates = [(msg, [msg["_row_id"], *(msg.get(ABSORBED_ROW_IDS) or ())]) for msg in messages[-tail_count:]
-                  if msg.get("role") == "assistant" and msg.get("_row_id")
+    # The CLI and gateway can reload without row IDs. The ordered UIDs still
+    # have to resolve to the exact, covered rows of this session.
+    candidates = [(msg, [uid, *msg[ABSORBED_MESSAGE_UIDS]]) for msg in messages[-tail_count:]
+                  if msg.get("role") == "assistant" and (uid := message_uid_or_none(msg))
                   and msg.get(ABSORBED_MESSAGE_UIDS) and not msg.get("tool_calls")
                   and not msg.get("_compressed_summary")]
-    ids = {i for _, run in candidates for i in run if i in covered}
-    if not ids:
+    if not candidates:
         return {}
+    wanted = {u for _, uids in candidates for u in uids}
     rows = conn.execute(
         "SELECT id, message_uid, absorbed_message_uids, content, display_kind, display_metadata FROM messages "
         "WHERE session_id = ? AND active = 1 AND role = 'assistant' AND tool_calls IS NULL "
-        "AND _compressed_summary = 0 AND id IN (SELECT value FROM json_each(?))",
-        (session_id, json.dumps(list(ids))))
-    by_id = {row["id"]: row for row in rows}
+        "AND _compressed_summary = 0 AND message_uid IN (SELECT value FROM json_each(?))",
+        (session_id, json.dumps(list(wanted))))
+    by_uid: dict[str, list[Any]] = {}
+    for row in rows:
+        by_uid.setdefault(row["message_uid"], []).append(row)
     copies = {}
-    for msg, run in candidates:
-        originals = _reply_sources(conn, session_id, msg, run, by_id, rewind_ids)
+    for msg, uids in candidates:
+        run = [row for u in uids for row in by_uid.get(u, ())]
+        if not run or any(row["id"] not in covered for row in run):
+            continue
+        run.sort(key=lambda row: row["id"])
+        originals = _reply_sources(conn, session_id, msg, run, uids, rewind_ids)
         if originals:
             rewind_ids.extend(originals)
             copies[id(msg)] = originals

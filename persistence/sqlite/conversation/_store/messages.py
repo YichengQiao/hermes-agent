@@ -31,6 +31,7 @@ from persistence.sqlite.conversation._store.uid_carry import (
     _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
     link_legacy_display_copies, snapshot_display_links)
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
+from persistence.sqlite.conversation._store.display_reconcile import prepare_display_keys, reconciliation_scan
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
 from persistence.sqlite.conversation._store.identity import (
     _absorbed_uids_json, _restore_identity_columns, _stable_tool_key, _tool_call_uid_map, _tool_call_uid_or_none,
@@ -778,7 +779,7 @@ def _clone_message_rows(holder: StoreHolder, conn, tail_ids: list[int], *, sessi
 def _archive_named_rows(
     holder: StoreHolder, conn, session_id: str, compacted_messages: list[dict[str, Any]], covered: list[int], *,
     tail_count: int, carried_messages: Optional[list[dict[str, Any]]], patched_model_config: Any,
-    patch: bool, merged_away: set[int], originals: dict, legacy: tuple, replacements: dict[int, int],
+    patch: bool, merged_away: set[int], originals: dict, legacy: tuple, replacements: dict[int, int], prepared,
 ) -> int:
     """Archive *covered* as summarized and clone every other active row after the new set.
 
@@ -825,7 +826,7 @@ def _archive_named_rows(
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)
         tool_calls_total += unseen_tool_calls
-    _reconcile_display_orders(holder, conn, session_id)
+    _reconcile_display_orders(holder, conn, session_id, prepared)
     link_legacy_display_copies(conn, session_id, legacy)
     conn.execute(
         f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
@@ -872,11 +873,12 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
     above the watermark or left unnamed) is not cloned: the carried copy is its one live row and the
     original takes rewind flags (#137197).
     """
+    prepared = prepare_display_keys(holder, session_id)
     return _execute_transcript_write(holder, lambda conn: _archive_and_compact_on_conn(holder,
         conn, session_id, compacted_messages, model_config_patch=model_config_patch,
         watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
         carried_messages=carried_messages, covered_ids=covered_ids,
-        unresolved_held=unresolved_held, held_for_cas=held_for_cas), compacted_messages)
+        unresolved_held=unresolved_held, held_for_cas=held_for_cas, prepared=prepared), compacted_messages)
 
 
 def _archive_and_compact_on_conn(
@@ -886,7 +888,7 @@ def _archive_and_compact_on_conn(
         carried_messages: Optional[list[dict[str, Any]]] = None,
         covered_ids: Optional[list[int]] = None,
         unresolved_held: Optional[list[dict[str, Any]]] = None,
-        held_for_cas: Optional[list[dict[str, Any]]] = None) -> int:
+        held_for_cas: Optional[list[dict[str, Any]]] = None, prepared=None) -> int:
     """:meth:`archive_and_compact` on the caller's write transaction (never commits). The owner
     and the worker/canonical-mutation verbs share this one body so they cannot drift."""
     from persistence.sqlite._state.errors import SessionCompressionInProgressError
@@ -925,7 +927,7 @@ def _archive_and_compact_on_conn(
         return _archive_named_rows(holder,
             conn, session_id, compacted_messages, proved[0], tail_count=tail_count,
             carried_messages=carried_messages, patched_model_config=patched_model_config, patch=patch,
-            merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements)
+            merged_away=proved[1], originals=originals, legacy=legacy, replacements=replacements, prepared=prepared)
     tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
         "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
         (session_id, int(watermark))).fetchall()]
@@ -967,7 +969,7 @@ def _archive_and_compact_on_conn(
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)
         tool_calls_total += tail_tool_calls
-    _reconcile_display_orders(holder, conn, session_id)
+    _reconcile_display_orders(holder, conn, session_id, prepared)
     link_legacy_display_copies(conn, session_id, legacy)
     conn.execute(f"{_SET_COUNTERS_SQL}{', model_config = ?' if patch else ''} WHERE id = ?",
         (inserted, tool_calls_total, *((patched_model_config,) if patch else ()), session_id))
@@ -1106,7 +1108,7 @@ def _restated_uids(row) -> tuple[str, ...]:
     return (row["message_uid"],) if restated else ()
 
 
-def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
+def _fold_summary_carrier(row, key: Any, first_by_uid: dict, restatements=None) -> Any:
     """The display identity both display reads give *row*, scanning rows in ``id`` order.
 
     A compaction carrier keeps its message's ``message_uid`` but not its content (the prior tail
@@ -1115,7 +1117,8 @@ def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
     uid = row["message_uid"]
     if not uid:
         return key
-    restated = (first_by_uid[u] for u in _restated_uids(row) if u in first_by_uid)
+    uids = _restated_uids(row) if restatements is None else restatements
+    restated = (first_by_uid[u] for u in uids if u in first_by_uid)
     if (folded := next(restated, None)) is not None:
         return folded
     if row["_compressed_summary"]:
@@ -1203,7 +1206,7 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     return [shown[key] for key in keys]
 
 
-def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> None:
+def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prepared=None) -> None:
     """Re-fold split display generations by the recomputed display key.
 
     A removed steer row gets its identity again too (its slot is never read): one stored before the
@@ -1215,27 +1218,20 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
         "SELECT message_uid FROM messages WHERE session_id = ? AND active = 1 AND message_uid IS NOT NULL "
         "GROUP BY message_uid HAVING COUNT(*) > 1", (session_id,))}
     owners: dict[int, str] = {}
+    query, keys_for = reconciliation_scan(holder, conn, session_id, prepared)
     last_id = 0
     while True:
-        rows = conn.execute(
-            "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, api_content, "
-            "display_kind, display_metadata, display_order, display_identity, message_uid, absorbed_message_uids, "
-            "_compressed_summary, active, compacted "
-            "FROM messages INDEXED BY idx_messages_session_id "
-            f"WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}') "
-            "ORDER BY id LIMIT 1000",
-            (session_id, last_id))
+        rows = conn.execute(query, (session_id, last_id))
         batch_start = last_id
         updates = []
         for row in rows:
             last_id = row["id"]
+            identity, restated = keys_for(row)
             if not row["active"] and not row["compacted"]:
-                identity = _display_identity(_display_dedupe_key(holder, row))
                 if identity != row["display_identity"]:
                     updates.append((row["display_order"], identity, last_id))
                 continue
-            identity = _fold_summary_carrier(
-                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity)
+            identity = _fold_summary_carrier(row, identity, uid_identity, restated)
             if not row["active"] and (row["display_order"] or 0) > last_id:
                 continue  # explicitly linked legacy display copy
             kept = row["display_order"] if row["display_identity"] == identity else None
@@ -1243,7 +1239,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
             # A payload hash can point at a different turn on the same clock tick. Preserve
             # legacy carriers but never assign an identified message another uid's slot.
             if uid := row["message_uid"]:
-                if order in owners and owners[order] != uid and not _restated_uids(row):
+                if order in owners and owners[order] != uid and not restated:
                     order = last_id
                 order = uid_slots.setdefault((uid, identity), order)
                 owners.setdefault(order, uid)

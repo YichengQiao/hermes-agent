@@ -1,0 +1,104 @@
+"""A long history must not hold the writer while rebuilding display keys (#173523)."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+from persistence.sqlite.conversation._store import messages as m, uid_carry
+from persistence.sqlite.conversation._store.sessions import create_session
+
+
+@pytest.fixture
+def store(backend, scope_a):
+    return backend.open(scope_a)
+
+
+def _seed(db, archived=True):
+    create_session(db, "s", source="desktop")
+    m.append_messages_batch(db, "s", [
+        dict(role="assistant", content=f"reply {i}", timestamp=1700000000.0 + i)
+        for i in range(1020)])
+    ids = [r[0] for r in db._read_all("SELECT id FROM messages WHERE session_id = 's' ORDER BY id")]
+    if archived:
+        db._execute_write(lambda c: c.execute(
+            "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 's' AND id <= ?", (ids[-11],)))
+    return ids
+
+
+@pytest.mark.parametrize(("named", "archived"), [(False, True), (True, True), (False, False)])
+def test_lease_and_concurrent_append_can_commit_during_display_work(store, monkeypatch, named, archived):
+    db = store.holder()
+    ids = _seed(db, archived)
+    create_session(db, "other", source="desktop")
+    lease = dict(session_id="other", holder="observer")
+    assert store.coordination.try_acquire_turn_lease(**lease)
+    started, resume = Event(), Event()
+    original = m._display_dedupe_key
+    visited = []
+
+    def pause(holder, row):
+        if row["content"] == "reply 0":
+            visited.append(row["id"])
+            started.set()
+            assert resume.wait(30)
+        return original(holder, row)
+
+    monkeypatch.setattr(m, "_display_dedupe_key", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        commit = pool.submit(m.archive_and_compact, db, "s", [
+            dict(role="assistant", content="summary", _compressed_summary=True)],
+            watermark=ids[-1], covered_ids=ids[-10:] if named else None)
+        try:
+            assert started.wait(20)
+            assert store.coordination.refresh_turn_lease(**lease, patience_s=3)
+            assert store.coordination.sweep_orphaned_completions(now=1700002000.0, dead_owners=frozenset()) == ()
+            m.append_message(db, "s", "user", "late")
+        finally:
+            resume.set()
+        assert commit.result(timeout=20) == 2
+    assert visited == [ids[0]]
+    assert [r["content"] for r in m.get_messages(db, "s")] == ["summary", "late"]
+
+
+@pytest.mark.parametrize("assignment", ["content = 'edited'", "timestamp = timestamp + 10"])
+def test_writer_does_not_apply_a_key_prepared_before_an_edit(store, monkeypatch, assignment):
+    db = store.holder()
+    rid = _seed(db)[0]
+    prepare = m.prepare_display_keys
+
+    def race(holder, sid):
+        prepared = prepare(holder, sid)
+        assert prepared
+        db._execute_write(lambda c: c.execute(f"UPDATE messages SET {assignment} WHERE id = ?", (rid,)))
+        return prepared
+
+    monkeypatch.setattr(m, "prepare_display_keys", race)
+    m.archive_and_compact(db, "s", [dict(role="user", content="summary")])
+    row = db._read_one("SELECT * FROM messages WHERE id = ?", (rid,))
+    assert row["display_identity"] == m._display_identity(m._display_dedupe_key(db, row))
+
+
+def test_no_pooled_reader_still_repairs_a_split_generation(store, monkeypatch):
+    db = store.holder()
+    rid = _seed(db)[0]
+    db._execute_write(lambda c: c.execute("UPDATE messages SET display_identity = zeroblob(32) WHERE id = ?", (rid,)))
+    monkeypatch.setattr(db, "_checkout_read_conn", lambda: None)
+    m.archive_and_compact(db, "s", [dict(role="user", content="summary")])
+    row = db._read_one("SELECT * FROM messages WHERE id = ?", (rid,))
+    assert row["display_identity"] == m._display_identity(m._display_dedupe_key(db, row))
+
+
+def test_uid_carry_keeps_an_older_forward_link_without_scanning_archived_bodies(store):
+    db = store.holder()
+    create_session(db, "s", source="desktop")
+    original = m.append_message(db, "s", "user", "question", timestamp=1700000000.0)
+    m.archive_and_compact(db, "s", [dict(role="user", content="question", timestamp=1700000000.0)])
+    carried = m.get_messages_as_conversation(db, "s", include_row_ids=True)
+    assert carried[0]["message_uid"]
+    m.archive_and_compact(db, "s", carried, tail_count=1)
+    with db._read_ctx() as conn:
+        assert uid_carry.snapshot_display_links(conn, "s") == {
+            carried[0]["_row_id"]: (carried[0]["message_uid"], [original])}
+        plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + uid_carry._DISPLAY_LINKS, ("s",))]
+        assert any("idx_messages_display_page" in step for step in plan), plan

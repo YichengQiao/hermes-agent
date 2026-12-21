@@ -376,6 +376,14 @@ class ToolCallGuardrailController:
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
 
+    def reset_read_dedup(self) -> None:
+        """Let a read replace content lost to compaction without renewing the turn's other limits."""
+        reads = {"read_file", "search_files", "skill_view"}
+        self._no_progress = {sig: state for sig, state in self._no_progress.items() if sig.tool_name not in reads}
+        if self._identical_streak_sig and self._identical_streak_sig.tool_name in reads:
+            # A fresh result must not become a pointer to a call that left the model's context.
+            self._identical_streak_sig = None
+
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
         return self._halt_decision

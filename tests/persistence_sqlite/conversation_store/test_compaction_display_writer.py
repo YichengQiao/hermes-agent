@@ -5,7 +5,7 @@ from threading import Event
 
 import pytest
 
-from persistence.sqlite.conversation._store import messages as m, uid_carry
+from persistence.sqlite.conversation._store import display_reconcile, messages as m, uid_carry
 from persistence.sqlite.conversation._store.sessions import create_session
 
 
@@ -54,11 +54,36 @@ def test_lease_and_concurrent_append_can_commit_during_display_work(store, monke
             assert store.coordination.refresh_turn_lease(**lease, patience_s=3)
             assert store.coordination.sweep_orphaned_completions(now=1700002000.0, dead_owners=frozenset()) == ()
             m.append_message(db, "s", "user", "late")
+            # Display hashing may take seconds. Its read snapshot must not pin the
+            # lease refresh and append in the WAL until the entire history is hashed.
+            with db._lock:
+                busy, frames, copied = db._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            assert busy == 0 and frames > 0 and copied == frames
         finally:
             resume.set()
         assert commit.result(timeout=20) == 2
     assert visited == [ids[0]]
     assert [r["content"] for r in m.get_messages(db, "s")] == ["summary", "late"]
+
+
+def test_large_payload_does_not_end_the_scan_or_extend_it_to_concurrent_appends(store, monkeypatch):
+    db = store.holder()
+    ids = _seed(db)
+    db._execute_write(lambda c: c.execute(
+        "UPDATE messages SET content = ? WHERE id = ?", ("x" * 600_000, ids[0])))
+    original = display_reconcile._keys
+    seen = []
+
+    def append_during_scan(holder, row):
+        seen.append(row["id"])
+        if row["id"] == ids[0]:
+            m.append_message(db, "s", "user", "later")
+        return original(holder, row)
+
+    monkeypatch.setattr(display_reconcile, "_keys", append_during_scan)
+    assert m.prepare_display_keys(db, "s") is not None
+    assert seen == ids
+    assert m.get_messages(db, "s")[-1]["content"] == "later"
 
 
 @pytest.mark.parametrize("assignment", ["content = 'edited'", "timestamp = timestamp + 10"])

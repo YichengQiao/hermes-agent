@@ -12,7 +12,9 @@ import sqlite3
 
 import pytest
 
-from persistence.conversation.messages import ConversationRequest, HeldCoverage, NewMessage, TranscriptRead, TranscriptView
+from persistence.conversation.messages import (
+    ConversationRequest, HeldCoverage, NewMessage, TranscriptRead, TranscriptView, stamp_live,
+)
 from persistence.conversation.sessions import NewSession
 from tests.persistence_sqlite.conftest import store_for
 
@@ -149,7 +151,8 @@ def test_a_rewritten_carry_claims_only_what_the_compressor_rewrote(store, scope_
     assert versions and all(text in display for text in versions)
 
 
-def test_repaired_replies_keep_separate_display_rows_across_compactions(backend, scope_a):
+@pytest.mark.parametrize("reload_history", [True, False], ids=["reload", "same-turn"])
+def test_repaired_replies_keep_separate_display_rows_across_compactions(backend, scope_a, reload_history):
     store = backend.open(scope_a)
     store.sessions.create(NewSession(SID, "test"))
     messages = store.messages
@@ -163,12 +166,16 @@ def test_repaired_replies_keep_separate_display_rows_across_compactions(backend,
 
     before = display()
     assert [row[0] for row in before] == ["ping", "alpha", "bravo"]
+    request = ConversationRequest(repair_alternation=True, include_row_ids=True)
+    live = None
     for _ in range(2):
-        request = ConversationRequest(repair_alternation=True, include_row_ids=True)
-        tail = [NewMessage.from_live(m.as_openai_message()) for m in messages.read_conversation(SID, request)]
+        if live is None or reload_history:
+            live = [m.as_openai_message() for m in messages.read_conversation(SID, request)]
+        tail = [NewMessage.from_live(m) for m in live]
         assert [m.content for m in tail] == ["ping", "alpha\nbravo"]
         ids = tuple(i for m in tail for i in (m.repair_target, *m.absorbed_row_ids))
-        messages.compact(SID, tail, carried_tail_count=2, coverage=HeldCoverage(covered_ids=ids))
+        result = messages.compact(SID, tail, carried_tail_count=2, coverage=HeldCoverage(covered_ids=ids))
+        stamp_live(live, result)
         assert _live(store) == ["ping", "alpha\nbravo"]
         assert display() == before
         assert len(store.search.search_messages("bravo")) == 1

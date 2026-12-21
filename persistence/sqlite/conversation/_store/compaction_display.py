@@ -33,37 +33,53 @@ def carried_text(conn, session_id: str, messages: list[dict[str, Any]]) -> dict[
     return {row["message_uid"]: row for row in rows}
 
 
-def preserve_repaired_replies(conn, session_id: str, tail: list[dict[str, Any]], covered: set[int]) -> set[int]:
+def preserve_repaired_replies(conn, session_id: str, messages: list[dict[str, Any]], tail_count: int,
+                              covered: set[int]) -> set[int]:
     """Archive the separate replies a carried replay joined, keeping only the join for the model.
 
     Query only the named rows, before the rewind. A dropped duplicate also contributes a row id,
     so require both the ordered identities and the text that alternation repair would have joined.
     """
+    from persistence.sqlite.conversation._store.messages import _decode_display_metadata
     from persistence.sqlite.conversation._store.rules import ABSORBED_ROW_IDS
 
-    candidates = [(msg, [msg.get("_row_id"), *msg[ABSORBED_ROW_IDS]]) for msg in tail
-                  if msg.get("role") == "assistant" and msg.get(ABSORBED_ROW_IDS)
+    if tail_count <= 0:
+        return set()
+    candidates = [(msg, [msg["_row_id"], *(msg.get(ABSORBED_ROW_IDS) or ())]) for msg in messages[-tail_count:]
+                  if msg.get("role") == "assistant" and msg.get("_row_id")
                   and msg.get(ABSORBED_MESSAGE_UIDS) and not msg.get("tool_calls")
                   and not msg.get("_compressed_summary")]
     ids = {i for _, run in candidates for i in run if i in covered}
     if not ids:
         return set()
     rows = conn.execute(
-        "SELECT id, message_uid, absorbed_message_uids, content FROM messages "
+        "SELECT id, message_uid, absorbed_message_uids, content, display_kind, display_metadata FROM messages "
         "WHERE session_id = ? AND active = 1 AND role = 'assistant' AND tool_calls IS NULL "
         "AND _compressed_summary = 0 AND id IN (SELECT value FROM json_each(?))",
         (session_id, json.dumps(list(ids))))
     by_id = {row["id"]: row for row in rows}
     keep = set()
     for msg, run in candidates:
-        if not all(i in by_id for i in run) or run != sorted(set(run)):
+        uid = message_uid_or_none(msg)
+        if uid is None:
             continue
-        uids = [message_uid_or_none(msg), *msg[ABSORBED_MESSAGE_UIDS]]
-        if _matches_repaired_replies(msg.get("content"), uids, [by_id[i] for i in run]):
+        uids = [uid, *msg[ABSORBED_MESSAGE_UIDS]]
+        # A second compaction in the same turn gets the join's new row ID from stamp_live,
+        # but still has the old absorbed IDs and no storage-only display flags. Supersede
+        # the hidden join normally, inheriting its flags only for an exact carry.
+        source = by_id.get(run[0])
+        repeated = (source is not None and source["display_kind"] == "hidden"
+                    and (_decode_display_metadata(source["display_metadata"]) or {}).get(MODEL_ONLY_DISPLAY_METADATA_KEY)
+                    and _matches_repaired_replies(msg.get("content"), uids, [source]))
+        if not repeated:
+            if len(run) < 2 or not all(i in by_id for i in run) or run != sorted(set(run)):
+                continue
+            if not _matches_repaired_replies(msg.get("content"), uids, [by_id[i] for i in run]):
+                continue
             keep.update(run)
-            # Search and previews skip hidden rows. DISPLAY skips model-only rows before paging.
-            msg["display_kind"] = "hidden"
-            msg["display_metadata"] = {**(msg.get("display_metadata") or {}), MODEL_ONLY_DISPLAY_METADATA_KEY: True}
+        # Search and previews skip hidden rows. DISPLAY skips model-only rows before paging.
+        msg["display_kind"] = "hidden"
+        msg["display_metadata"] = {**(msg.get("display_metadata") or {}), MODEL_ONLY_DISPLAY_METADATA_KEY: True}
     return keep
 
 

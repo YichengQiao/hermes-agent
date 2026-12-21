@@ -802,12 +802,10 @@ def _archive_named_rows(
     rewind_ids = list(carried_ids)
     if tail_below > 0:
         rewind_ids += _tail_originals(covered_active, tail_below, merged_away)
-    if tail_count > 0:
-        preserved = preserve_repaired_replies(conn, session_id, compacted_messages[-tail_count:], covered_set)
-        rewind_ids = [row_id for row_id in rewind_ids if row_id not in preserved]
+    preserved = preserve_repaired_replies(conn, session_id, compacted_messages, tail_count, covered_set)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
-    rewind_ids = list(dict.fromkeys(rewind_ids))
+    rewind_ids = list(dict.fromkeys(row_id for row_id in rewind_ids if row_id not in preserved))
     last_summarised_ts = _max_active_timestamp(conn, session_id, rewind_ids)
     _carry_uid_timestamps(holder, conn, session_id, compacted_messages, exclude_ids=clone_ids, replacements=replacements)
     if rewind_ids:

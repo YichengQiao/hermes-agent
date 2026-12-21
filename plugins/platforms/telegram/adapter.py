@@ -3481,13 +3481,12 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _resume_partial_send(
         self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
-        """Send only the chunks a partial ``send()`` could not deliver (``undelivered_chunks``, or the never-attempted
-        ``unattempted_chunks``), continuing the message-id sequence; ``None`` when no tail is certain-undelivered."""
+        """Continue the message-id sequence with only the known unsent chunks, once connected."""
         raw = result.raw_response if isinstance(result.raw_response, dict) else {}
         if raw.get("undelivered_rich_parts") and self._bot:  # a rich part that never left: resend it rich
             return await resume_rich_parts(self, chat_id, result, metadata)
         undelivered = raw.get("undelivered_chunks") or raw.get("unattempted_chunks")
-        if not undelivered or not self._bot:
+        if not undelivered or not self._bot or getattr(self, "_send_path_degraded", False):
             return None
         delivered = list(raw.get("delivered_message_ids") or ())
         prior = len(delivered)

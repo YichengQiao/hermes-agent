@@ -51,7 +51,7 @@ def _claimed_row(row: dict[str, Any], profile: str, *, needs_marker: bool, runti
         obligation_id=row["obligation_id"], session_key=row["session_key"], platform=row["platform"], chat_id=row["chat_id"],
         thread_id=row["thread_id"], content=row["content"], profile=profile, attempts=row["attempts"] + 1,
         needs_marker=needs_marker, marker=marker if needs_marker and marker else None, runtime_recovery=runtime,
-        last_error=last_error or None)
+        last_error=last_error or None, split_resume=row.get("split_resume") if row["state"] == "failed" else None)
 
 
 class ObligationLedger:
@@ -89,10 +89,10 @@ class ObligationLedger:
             "created_at": now, "updated_at": now, "owner_pid": None, "owner_started_at": None,
             "last_error": None, "adapter_profile": _profile(adapter_profile)}
 
-    def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
+    def _update_state(self, obligation_id: str, state: str, error: str = "", split_resume: Optional[str] = None) -> None:
         row = self._obligations().get(obligation_id)
         if row is not None:
-            row.update(state=state, updated_at=time.time(), last_error=error[:500] if error else None)
+            row.update(state=state, updated_at=time.time(), last_error=error[:500] if error else None, split_resume=split_resume)
 
     def mark_obligation_attempting(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "attempting")
@@ -100,8 +100,8 @@ class ObligationLedger:
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "delivered")
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
-        self._update_state(obligation_id, "failed", error)
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = '', split_resume: Optional[str] = None) -> None:
+        self._update_state(obligation_id, "failed", error, split_resume)
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
         if owner.started_at is None:

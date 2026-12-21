@@ -1561,6 +1561,7 @@ class SendResult:
     link_fallback: bool = False  # a media URL went out as text in place of a refused upload: not delivered media
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`: branch on it, not on ``error`` text.
     error_kind: Optional[str] = None
+    split_resume: Optional[str] = None  # durable remainder for an opted-in split final
 
 
 # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the
@@ -3408,7 +3409,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     @records_delivery
     async def _send_with_retry(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Any = None,
-        max_retries: int = 2, base_delay: float = 2.0) -> SendResult:
+        max_retries: int = 2, base_delay: float = 2.0, *, ledgered: bool = False) -> SendResult:
         """Send with exponential-backoff retry on transient network errors; permanent
         failures fall back to a plain-text send, exhausted retries notify the user."""
         async def _send(text: str) -> SendResult:
@@ -3416,7 +3417,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         tried, as_file = await try_reply_file(self, chat_id, content, reply_to=reply_to, metadata=metadata)
         if as_file or tried:  # past MAX_SPLIT_MESSAGES: one file; a failed upload never retried as a file (#152012)
             with reply_file_off():
-                return as_file or await self._send_with_retry(chat_id, content, reply_to, metadata, max_retries, base_delay)
+                return as_file or await self._send_with_retry(
+                    chat_id, content, reply_to, metadata, max_retries, base_delay, ledgered=ledgered)
         async def _send_again(previous: SendResult) -> Optional[SendResult]:
             """Retry: the whole payload normally; only the undelivered remainder after a partial split
             delivery (``raw_response["partial_overflow"]``). ``None`` when the adapter cannot resume — the
@@ -3493,13 +3495,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 ):
                     break  # error switched to non-transient — fall through to plain-text fallback
             else:
-                # All retries exhausted (loop completed without break) — notify user.
-                # If the final failure is a rate-limit / still carries a server
-                # retry_after, do NOT send the delivery-failure notice now: the notice
-                # send would land inside the same flood penalty and re-enter the ban
-                # (a fourth send at t=378 in an [0, 189, 378, 378] sequence). Return
-                # the typed failure so the delivery ledger owns redelivery after the
-                # cooldown instead — no extra sleep or request needed.
+                # A failure notice inside the same flood window renews the penalty. Return the
+                # typed failure so the ledger owns redelivery after the cooldown.
                 if self._is_rate_limited_error(error_str) or result.retry_after is not None:
                     logger.error(
                         "[%s] Rate-limited send exhausted retries; returning typed failure "
@@ -3508,7 +3505,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     )
                     return result
                 logger.error("[%s] Failed to deliver response after %d retries: %s", self.name, max_retries, error_str)
-                # Not a diagnostic: the requested result itself was lost and this is its only signal.
+                # The head is visible and the ledger will send the rest. Asking for a retry now duplicates it.
+                if ledgered and self._is_partial_delivery(result):
+                    return result
                 notice = t("gateway.notify.delivery_failed_retry")
                 try:
                     await _send(notice)

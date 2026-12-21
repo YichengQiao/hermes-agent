@@ -47,7 +47,8 @@ def _ensure_obligations_table(conn) -> None:
             owner_started_at INTEGER,
             last_error TEXT,
             adapter_profile TEXT,
-            routing_metadata TEXT
+            routing_metadata TEXT,
+            split_resume TEXT
         )"""
     )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
@@ -55,6 +56,8 @@ def _ensure_obligations_table(conn) -> None:
         add_column_if_missing(conn, "delivery_obligations", "adapter_profile", "adapter_profile TEXT")
     if "routing_metadata" not in columns:
         add_column_if_missing(conn, "delivery_obligations", "routing_metadata", "routing_metadata TEXT")
+    if "split_resume" not in columns:
+        add_column_if_missing(conn, "delivery_obligations", "split_resume", "split_resume TEXT")
 
 
 # Drops settled rows past retention, then the oldest rows over the row cap, settled ones first.
@@ -78,7 +81,8 @@ def _prune_unlocked(conn, now: float) -> None:
 
 def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
                  needs_marker: bool, runtime: bool = False, flood: bool = False,
-                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None) -> ClaimedObligation:
+                 last_error: Optional[str] = None, routing_metadata: Optional[str] = None,
+                 split_resume: Optional[str] = None) -> ClaimedObligation:
     """A claimed row for redelivery. A marked row names its own cause: ``flood`` gets the flood marker at boot or at
     runtime, a ``runtime`` reconnect replay the reconnect marker, and a boot-recovered crash the caller's restart
     marker default (``marker`` None). ``last_error`` is the row's pre-claim error."""
@@ -87,7 +91,7 @@ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attemp
         obligation_id=oid, session_key=session_key, platform=platform, chat_id=chat_id, thread_id=thread_id,
         content=content, needs_marker=needs_marker, marker=marker if needs_marker and marker else None,
         profile=profile, runtime_recovery=runtime, last_error=last_error or None, attempts=attempts + 1,
-        routing_metadata=routing_metadata)
+        routing_metadata=routing_metadata, split_resume=split_resume)
 
 
 def _expected_profile(profile: Optional[str]) -> str:
@@ -153,13 +157,13 @@ class DeliveryObligationVerbs:
             self._obligation_write(_do)
 
     # Sets one row's state and error whatever its owner; the error keeps its first 500 characters.
-    def _update_state(self, obligation_id: str, state: str, error: str = "") -> None:
+    def _update_state(self, obligation_id: str, state: str, error: str = "", split_resume: Optional[str] = None) -> None:
         def _do(conn):
             conn.execute(
                 """UPDATE delivery_obligations
-                   SET state=?, updated_at=?, last_error=?
+                   SET state=?, updated_at=?, last_error=?, split_resume=?
                    WHERE obligation_id=?""",
-                (state, time.time(), error[:500] if error else None, obligation_id))
+                (state, time.time(), error[:500] if error else None, split_resume, obligation_id))
         with translated():
             self._obligation_write(_do)
 
@@ -169,8 +173,8 @@ class DeliveryObligationVerbs:
     def mark_obligation_delivered(self, *, obligation_id: str) -> None:
         self._update_state(obligation_id, "delivered")
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
-        self._update_state(obligation_id, "failed", error=error)
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = '', split_resume: Optional[str] = None) -> None:
+        self._update_state(obligation_id, "failed", error=error, split_resume=split_resume)
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:
         """Return an unsent runtime claim to ``failed`` without spending an attempt, fail-closed to the exact
@@ -207,12 +211,12 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, state, attempts, created_at,
-                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata
+                          owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, split_resume
                    FROM delivery_obligations
                    WHERE state IN ('pending', 'attempting', 'failed')"""
             ).fetchall()
             for (oid, session_key, platform, chat_id, thread_id, content, state, attempts, created_at,
-                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata) in rows:
+                 owner_pid, owner_started_at, adapter_profile, last_error, updated_at, routing_metadata, split_resume) in rows:
                 if RecordedOwner(pid=owner_pid, started_at=owner_started_at) not in dead_owners:
                     continue  # a live gateway still owns this row
                 if attempts >= OBLIGATION_MAX_ATTEMPTS or (now - created_at) > OBLIGATION_STALE_AFTER_SECONDS:
@@ -254,7 +258,8 @@ class DeliveryObligationVerbs:
                                                 adapter_profile or "default",
                                                 needs_marker=state != "pending" or attempts > 0, flood=flood_row,
                                                 last_error=last_error,
-                                                routing_metadata=routing_metadata))
+                                                routing_metadata=routing_metadata,
+                                                split_resume=split_resume if state == "failed" else None))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)
@@ -276,7 +281,7 @@ class DeliveryObligationVerbs:
             rows = conn.execute(
                 """SELECT obligation_id, session_key, platform, chat_id, thread_id,
                           content, attempts, created_at, owner_pid,
-                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata
+                          owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, split_resume
                    FROM delivery_obligations
                    WHERE state='failed' AND platform=?""", (platform,)).fetchall()
             current = {row[0]: row for row in rows}
@@ -285,7 +290,7 @@ class DeliveryObligationVerbs:
                 if row is None:
                     continue
                 (oid, session_key, row_platform, chat_id, thread_id, content, attempts, created_at,
-                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata) = row
+                 owner_pid, owner_started_at, last_error, adapter_profile, updated_at, routing_metadata, split_resume) = row
                 # Exact process-start matching prevents PID reuse from stealing work.
                 if adapter_profile != expected_profile or owner_pid != pid or owner_started_at != started:
                     continue
@@ -311,7 +316,7 @@ class DeliveryObligationVerbs:
                     claimed.append(_claimed_row(oid, session_key, row_platform, chat_id, thread_id, content,
                                                 attempts, adapter_profile, needs_marker=True, runtime=True,
                                                 flood=is_flood_error(last_error), last_error=last_error,
-                                                routing_metadata=routing_metadata))
+                                                routing_metadata=routing_metadata, split_resume=split_resume))
             return tuple(claimed)
         with translated():
             return self._obligation_write(_do)

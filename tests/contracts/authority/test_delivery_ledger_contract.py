@@ -38,6 +38,23 @@ def record(coord, oid: str, *, owner: OwnerStamp = OLD, platform: str = "telegra
                                      content=content, adapter_profile=profile, owner=owner)
 
 
+def test_failed_split_resumes_after_owner_change_but_an_inflight_send_is_ambiguous(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+    record(coord, "split")
+    coord.mark_obligation_failed(obligation_id="split", error="refused", split_resume="chunks 2+3")
+    claimed, = coord.sweep_recoverable_obligations(now=NOW, owner=ME, dead_owners=DEAD)
+    assert (claimed.content, claimed.split_resume) == ("reply", "chunks 2+3")
+    coord.mark_obligation_failed(obligation_id="split", error="refused", split_resume="chunk 3")
+    candidate, = coord.list_runtime_retry_candidates("telegram", owner=ME)
+    due = RetryDue("split", candidate.updated_at, candidate.last_error, candidate.attempts, NOW)
+    claimed, = coord.sweep_failed_obligations_for_runtime("telegram", now=NOW, owner=ME, due=[due])
+    assert (claimed.content, claimed.split_resume) == ("reply", "chunk 3")
+    # The worker died after claiming the tail. It may have arrived; keep the usual duplicate warning.
+    claimed, = coord.sweep_recoverable_obligations(
+        now=NOW, owner=OLD, dead_owners=frozenset({RecordedOwner(ME.pid, ME.started_at)}))
+    assert claimed.needs_marker and claimed.split_resume is None
+
+
 def test_flood_policy_helpers():
     assert is_flood_error("flood_control:12") and is_flood_error("Flood control exceeded. Retry in 7 seconds")
     assert not is_flood_error("send_path_degraded") and not is_flood_error(None)

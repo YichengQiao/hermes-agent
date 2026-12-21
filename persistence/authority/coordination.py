@@ -450,6 +450,7 @@ class ClaimedObligation:
     adopted: bool = False
     not_before: Optional[float] = None
     routing_metadata: Optional[str] = None
+    split_resume: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -636,8 +637,9 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """State ``delivered``, ``updated_at`` now, error cleared."""
         ...
 
-    def mark_obligation_failed(self, *, obligation_id: str, error: str = '') -> None:
-        """State ``failed``, ``updated_at`` now, ``last_error`` ``error[:500]`` or NULL."""
+    def mark_obligation_failed(self, *, obligation_id: str, error: str = '', split_resume: Optional[str] = None) -> None:
+        """Record failure and replace the transport's split-send checkpoint atomically. Keep the
+        original content for crash deduplication. Only a claim of a failed row may resume it."""
         ...
 
     def release_runtime_obligation_claim(self, *, obligation_id: str, error: str = '', owner: OwnerStamp) -> bool:

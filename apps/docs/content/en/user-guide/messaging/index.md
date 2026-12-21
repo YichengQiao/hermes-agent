@@ -360,8 +360,13 @@ Semantics are honest at-least-once:
   after the recorded penalty expires, without requiring a reconnect or restart.
   A restart during the penalty adopts the stored reply without spending a retry
   attempt or re-running the agent. Retries retain the original agent, chat
-  and thread. A rate-limit recovery prefix warns that earlier chunks may already
-  have arrived; the ledger cannot infer partial delivery from message length.
+  and thread. When retrying the whole reply, a recovery notice warns that
+  earlier chunks may already have arrived.
+- For **split Telegram MarkdownV2 replies**, the ledger saves the remaining
+  parts when Telegram confirms the earlier ones and the adapter identifies
+  which parts to retry. Recovery continues from the first outstanding part,
+  even after a restart. An interrupted send with an unknown outcome still
+  uses the marked full reply.
 - Any other rejected final send (a platform 5xx, an unclassified error) is retried the same
   way after a growing backoff (30 s, then 2 min); the last budgeted attempt is left for the
   next gateway start, so an outage that outlasts the timer never strands the reply. A

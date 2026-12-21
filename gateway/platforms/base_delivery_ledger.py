@@ -10,6 +10,7 @@ import logging
 from typing import Any, Awaitable, Callable, Optional
 
 from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
+from gateway.platforms.split_delivery import split_checkpoint
 
 logger = logging.getLogger("gateway.platforms.base")
 
@@ -41,8 +42,12 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
                     len(text_content), event.source.chat_id)
         if obligation_id is not None:
             await adapter._release_turn_marker(event)  # the ledger now owns the crash recovery
+        resume = obligation_id is not None and getattr(type(delivery_adapter), "SPLIT_RESUME_FORMAT", None)
         result = await delivery_adapter._send_with_retry(
-            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
+            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata,
+            **({"ledgered": True} if resume else {}))
+        if resume and not result.success:
+            result.split_resume = split_checkpoint(delivery_adapter, result, reply_to, send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
         return result
 
@@ -132,12 +137,12 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
     backoff has passed instead of waiting for the next restart (#91653)."""
     try:
         from gateway.dead_targets import classify_dead_error
-        from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
+        from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_send_failed
         if getattr(result, "success", False):
             await asyncio.to_thread(mark_delivered, obligation_id)
             return
         error = str(getattr(result, "error", "") or "")
-        await asyncio.to_thread(mark_failed, obligation_id, error)
+        await asyncio.to_thread(mark_send_failed, obligation_id, error, result)
         if is_reconnect_only(error):
             redeliver = getattr(
                 adapter.gateway_runner, "_redeliver_failed_obligations_for_platform", None)

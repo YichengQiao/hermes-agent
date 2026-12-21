@@ -133,7 +133,7 @@ class TestSchemaMigration:
                 row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")
             }
 
-        assert "adapter_profile" in columns
+        assert {"adapter_profile", "routing_metadata", "split_resume"} <= columns
 
 
 class TestStateMachine:

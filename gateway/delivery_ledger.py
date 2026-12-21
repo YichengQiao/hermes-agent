@@ -41,9 +41,8 @@ RECONNECTED_MARKER = ("♻️ Recovered reply — the messaging platform reconne
                       "delivery failed, so this may be a duplicate:\n\n")
 # A reply refused by flood control may have gone out as several requests (the adapter chunks long replies,
 # and MarkdownV2 escaping alone can push a reply that fits one message into two), and the platform may have
-# accepted the first chunk(s) before refusing the rest; the send result does not say which landed. The raw
-# length of the stored text says nothing about that, so every flood redelivery carries a marker, and neither
-# of the markers above tells the truth here (no restart, no reconnect): the rate limit gets its own.
+# accepted earlier chunks. Without a compatible split checkpoint the full resend carries a marker.
+# The raw length says nothing about what landed, and the rate limit may involve no restart or reconnect.
 FLOOD_MARKER = ("♻️ Recovered reply — the messaging platform's rate limit refused the original, so part of "
                 "it may already have arrived above:\n\n")
 
@@ -265,9 +264,18 @@ def mark_delivered(obligation_id: str) -> None:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
 
 
-def mark_failed(obligation_id: str, error: str = "") -> None:
+def mark_send_failed(obligation_id: str, error: str, result: Any) -> None:
+    """An ordinary failure drops any earlier checkpoint: this attempt may have reached the chat."""
+    checkpoint = getattr(result, "split_resume", None)
+    if isinstance(checkpoint, str) and checkpoint:
+        mark_failed(obligation_id, error, split_resume=checkpoint)
+    else:
+        mark_failed(obligation_id, error)
+
+
+def mark_failed(obligation_id: str, error: str = "", *, split_resume: Optional[str] = None) -> None:
     with _DB_LOCK, _store() as store:
-        store.coordination.mark_obligation_failed(obligation_id=obligation_id, error=error)
+        store.coordination.mark_obligation_failed(obligation_id=obligation_id, error=error, split_resume=split_resume)
 
 
 def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
@@ -312,7 +320,8 @@ def _claimed_dict(row: ClaimedObligation) -> dict[str, Any]:
     return {**head, "needs_marker": row.needs_marker, **({"marker": row.marker} if row.marker else {}),
             "profile": row.profile, **({"runtime_recovery": True} if row.runtime_recovery else {}),
             **({"last_error": row.last_error} if row.last_error else {}), "attempts": row.attempts,
-            "routing_metadata": _decode_routing_snapshot(row.routing_metadata)}
+            "routing_metadata": _decode_routing_snapshot(row.routing_metadata),
+            **({"split_resume": row.split_resume} if row.split_resume else {})}
 
 
 def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Optional[set] = None,

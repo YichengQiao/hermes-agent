@@ -24,6 +24,14 @@ class TelegramSendPathRecoveryMixin:
     delivery-failure notice, which can outlast the delay). Healthy polling raises no second edge,
     so the row's own write re-arms the sweep."""
 
+    # _resume_partial_send accepts these formatted chunks even on a fresh adapter. A private
+    # topic needs its anchor on every chunk, including the ones delivered after a restart.
+    SPLIT_RESUME_FORMAT = "telegram-markdown-v2/1"
+    SPLIT_RESUME_ROUTING = (
+        "thread_id", "message_thread_id", "direct_messages_topic_id", "telegram_direct_messages_topic_id",
+        "telegram_dm_topic_reply_fallback", "telegram_reply_to_message_id", "telegram_dm_topic_created_for_send",
+    )
+
     async def _finalize_delivery_obligation(self, obligation_id, result, event, delivery_adapter) -> None:
         await super()._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
         if (not getattr(result, "success", False) and getattr(result, "error", None) == "send_path_degraded"

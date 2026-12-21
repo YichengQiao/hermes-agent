@@ -152,7 +152,8 @@ def test_a_rewritten_carry_claims_only_what_the_compressor_rewrote(store, scope_
 
 
 @pytest.mark.parametrize("reload_history", [True, False], ids=["reload", "same-turn"])
-def test_repaired_replies_keep_separate_display_rows_across_compactions(backend, scope_a, reload_history):
+@pytest.mark.parametrize("count_absorbed", [True, False], ids=["durable-rows", "message-count"])
+def test_repaired_replies_keep_separate_display_rows_across_compactions(backend, scope_a, reload_history, count_absorbed):
     store = backend.open(scope_a)
     store.sessions.create(NewSession(SID, "test"))
     messages = store.messages
@@ -174,7 +175,9 @@ def test_repaired_replies_keep_separate_display_rows_across_compactions(backend,
         tail = [NewMessage.from_live(m) for m in live]
         assert [m.content for m in tail] == ["ping", "alpha\nbravo"]
         ids = tuple(i for m in tail for i in (m.repair_target, *m.absorbed_row_ids))
-        result = messages.compact(SID, tail, carried_tail_count=2, coverage=HeldCoverage(covered_ids=ids))
+        # The agent includes the absorbed reply until the first compaction retires its row.
+        count = sum(messages.message_role(SID, i) is not None for i in ids) if count_absorbed else len(tail)
+        result = messages.compact(SID, tail, carried_tail_count=count, coverage=HeldCoverage(covered_ids=ids))
         stamp_live(live, result)
         assert _live(store) == ["ping", "alpha\nbravo"]
         assert display() == before
@@ -196,3 +199,43 @@ def test_rewritten_join_is_not_hidden_by_its_source_ids(store):
                      coverage=HeldCoverage(covered_ids=(first.repair_target, second.repair_target)))
     assert "edited" in _display(store)
     assert "another reply" not in _display(store)
+
+
+@pytest.mark.parametrize("reload_before_edit", [False, True], ids=["live", "restored"])
+def test_edit_after_repair_replaces_only_that_join_and_survives_another_carry(backend, scope_a, reload_before_edit):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(SID, "test"))
+    messages = store.messages
+    for role, text, ts in [("user", "earlier", 50.), ("assistant", "bravo", 51.),
+                           ("user", "ping", 100.), ("assistant", "alpha", 101.), ("assistant", "bravo", 3701.)]:
+        messages.append(SID, NewMessage(role, text, timestamp=ts))
+
+    def read():
+        request = ConversationRequest(repair_alternation=True, include_row_ids=True)
+        return [m.as_openai_message() for m in messages.read_conversation(SID, request)]
+
+    def carry(live):
+        tail = [NewMessage.from_live(m) for m in live]
+        ids = tuple(i for m in tail for i in (m.repair_target, *m.absorbed_row_ids))
+        count = sum(messages.message_role(SID, i) is not None for i in ids)
+        result = messages.compact(SID, tail, carried_tail_count=count, coverage=HeldCoverage(covered_ids=ids))
+        stamp_live(live, result)
+
+    live = read()
+    assert live[-1]["content"] == "alpha\nbravo"
+    carry(live)
+    assert _display(store) == "earlier\nbravo\nping\nalpha\nbravo"
+    if reload_before_edit:
+        live = read()
+    live[-1]["content"] = "edited"
+    for _ in range(2):
+        carry(live)
+        assert _live(store) == ["earlier", "bravo", "ping", "edited"]
+        assert _display(store) == "earlier\nbravo\nping\nedited"
+        assert not store.search.search_messages("alpha")
+        assert len(store.search.search_messages("bravo")) == len(store.search.search_messages("edited")) == 1
+
+    messages.rewind_user_turn(SID, -1)
+    assert _display(store) == "earlier\nbravo"
+    assert not store.search.search_messages("edited")
+    assert len(store.search.search_messages("bravo")) == 1

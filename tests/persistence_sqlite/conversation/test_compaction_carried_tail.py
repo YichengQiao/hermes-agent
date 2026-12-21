@@ -201,8 +201,8 @@ def test_rewritten_join_is_not_hidden_by_its_source_ids(store):
     assert "another reply" not in _display(store)
 
 
-@pytest.mark.parametrize("reload_before_edit", [False, True], ids=["live", "restored"])
-def test_edit_after_repair_replaces_only_that_join_and_survives_another_carry(backend, scope_a, reload_before_edit):
+@pytest.mark.parametrize("history", ["live", "restored", "watermark"])
+def test_edit_after_repair_replaces_only_that_join_and_survives_another_carry(backend, scope_a, history):
     store = backend.open(scope_a)
     store.sessions.create(NewSession(SID, "test"))
     messages = store.messages
@@ -211,11 +211,15 @@ def test_edit_after_repair_replaces_only_that_join_and_survives_another_carry(ba
         messages.append(SID, NewMessage(role, text, timestamp=ts))
 
     def read():
-        request = ConversationRequest(repair_alternation=True, include_row_ids=True)
+        request = ConversationRequest(repair_alternation=True, include_row_ids=history != "watermark")
         return [m.as_openai_message() for m in messages.read_conversation(SID, request)]
 
     def carry(live):
         tail = [NewMessage.from_live(m) for m in live]
+        if history == "watermark":
+            result = messages.compact(SID, tail, watermark=messages.active_watermark(SID), carried_tail_count=len(tail))
+            stamp_live(live, result)
+            return
         ids = tuple(i for m in tail for i in (m.repair_target, *m.absorbed_row_ids))
         count = sum(messages.message_role(SID, i) is not None for i in ids)
         result = messages.compact(SID, tail, carried_tail_count=count, coverage=HeldCoverage(covered_ids=ids))
@@ -225,7 +229,7 @@ def test_edit_after_repair_replaces_only_that_join_and_survives_another_carry(ba
     assert live[-1]["content"] == "alpha\nbravo"
     carry(live)
     assert _display(store) == "earlier\nbravo\nping\nalpha\nbravo"
-    if reload_before_edit:
+    if history != "live":
         live = read()
     live[-1]["content"] = "edited"
     for _ in range(2):

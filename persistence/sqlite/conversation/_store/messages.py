@@ -937,6 +937,8 @@ def _archive_and_compact_on_conn(
             "ORDER BY id DESC LIMIT ?",
             (session_id, *((int(watermark),) if bound else ()),
              int(tail_below) + _uncounted_merged_rows(compacted_messages[-int(tail_count):]))).fetchall()]
+    # Without a coverage proof only the pre-existing rewind targets can supply a repaired reply.
+    copies = prepare_repaired_replies(conn, session_id, compacted_messages, tail_count, set(rewind_ids), rewind_ids)
     # A weak claim (a rewritten carry naming the row) is archived as compacted history, never rewound out of display.
     rewind_ids += [row_id for row_id in tail_ids if row_id not in weak_claims]
     rewind_ids = list(dict.fromkeys(rewind_ids))
@@ -951,7 +953,7 @@ def _archive_and_compact_on_conn(
         conn.execute(_ARCHIVE_ACTIVE_SQL, (session_id,))
     _stamp_compaction_summary_timestamps(compacted_messages, last_summarised_ts, _min_timestamp(conn, clone_ids))
     inserted, tool_calls_total = _insert_message_rows(
-        holder, conn, session_id, compacted_messages, originals=originals)
+        holder, conn, session_id, compacted_messages, originals=originals, display_copies=copies)
     if clone_ids:
         _clone_message_rows(holder, conn, clone_ids)
         inserted += len(clone_ids)

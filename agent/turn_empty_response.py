@@ -28,6 +28,7 @@ _INLINE_THINK_RE = re.compile(r'<think>|<thinking>|<reasoning>', re.IGNORECASE)
 
 # Loop exit stamped when a machinery turn ends with the model adding nothing.
 NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
+DELEGATE_NO_REPLY_EXIT = "delegate_no_reply"
 
 # Assistant row persisted for that exit: the same marker a deliberate no-reply on a human
 # turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
@@ -237,6 +238,27 @@ def _partial_stream_reply(agent: Any) -> Optional[str]:
     return recovered
 
 
+def _empty_delegate_stop(agent, message, response, finish_reason, messages) -> bool:
+    """Only a fresh, schema-free child can settle an explicitly empty Chat Completions stop."""
+    if (getattr(agent, "platform", None) != "subagent" or not getattr(agent, "_delegate_depth", 0)
+            or getattr(agent, "_delegate_output_schema", None) is not None
+            or finish_reason != "stop" or getattr(agent, "api_mode", None) != "chat_completions"):
+        return False
+    # Normalization defaults a missing finish reason to stop. Require a real stop
+    # and keep dropped actions, refusals and reasoning-only output on the recovery path.
+    choices = getattr(response, "choices", None)
+    if not choices or getattr(response, "error", None) or getattr(choices[0], "finish_reason", None) != "stop":
+        return False
+    raw = getattr(choices[0], "message", None)
+    return (
+        raw is not None and getattr(raw, "content", False) in ("", None)
+        and not any(getattr(raw, key, None) for key in ("refusal", "function_call", "tool_calls"))
+        and not (message.content or message.reasoning or message.reasoning_content or message.reasoning_details)
+        and not getattr(message.usage, "completion_tokens", 0)
+        and not any(m.get("role") in ("assistant", "tool") for m in messages)
+    )
+
+
 def _machinery_quiet_exit(agent: Any, assistant_message: Any, finish_reason: str, messages: Any) -> bool:
     """End a machinery turn's empty reply quietly; True when it did.
 
@@ -253,6 +275,11 @@ def _machinery_quiet_exit(agent: Any, assistant_message: Any, finish_reason: str
         "Empty response on a machinery turn (%s): ending the turn without a reply",
         _latest_user_display_kind(messages),
     )
+    _close_silent_turn(agent, assistant_message, finish_reason, messages)
+    return True
+
+
+def _close_silent_turn(agent, assistant_message, finish_reason, messages) -> None:
     # Close the turn in the transcript. The finalizer appends an assistant row only for a
     # non-empty final, and a user row left unanswered makes the next pre-call repair merge
     # the following human prompt into the notice (text and display_kind both lost). The
@@ -261,7 +288,6 @@ def _machinery_quiet_exit(agent: Any, assistant_message: Any, finish_reason: str
     assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
     assistant_msg["content"] = MACHINERY_NO_REPLY_ROW
     append_message(messages, assistant_msg)
-    return True
 
 
 def recover_empty_response(
@@ -295,6 +321,13 @@ def recover_empty_response(
 
     if _machinery_quiet_exit(agent, assistant_message, finish_reason, messages):
         _turn_exit_reason = NOTIFICATION_NO_REPLY_EXIT
+        final_response = ""
+        return _verdict("break")
+
+    if (api_call_count == 1 and not conversation_history
+            and _empty_delegate_stop(agent, assistant_message, response, finish_reason, messages)):
+        _close_silent_turn(agent, assistant_message, finish_reason, messages)
+        _turn_exit_reason = DELEGATE_NO_REPLY_EXIT
         final_response = ""
         return _verdict("break")
 

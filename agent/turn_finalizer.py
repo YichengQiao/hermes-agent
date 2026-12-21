@@ -16,6 +16,7 @@ from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
+from agent.turn_empty_response import DELEGATE_NO_REPLY_EXIT
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
@@ -767,7 +768,8 @@ def finalize_turn(
         final_response is not None
         and not failed
         and not interrupted
-        and (api_call_count < agent.max_iterations or str(_turn_exit_reason).startswith("text_response("))
+        and (api_call_count < agent.max_iterations or str(_turn_exit_reason).startswith("text_response(")
+             or _turn_exit_reason == DELEGATE_NO_REPLY_EXIT)
     )
 
     _rollback_interrupted_preflight_display(agent, interrupted)

@@ -24,7 +24,6 @@ from gateway.session_contract import (
     SessionRef, Submission, SubscriptionSnapshot)
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.session_events import READ_THEN_LOCK_READS, Overtaken, SessionEvents
-from gateway.session_exhaustion import recover_queue_moves
 from gateway import session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
@@ -1961,6 +1960,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
     epoch = await persistence.aio.runtime.begin_epoch(instance_id=instance_id)
+    from gateway.session_exhaustion import recover_queue_moves
     from gateway.session_prompt_restore import reconcile_owner_prompts
     await asyncio.to_thread(reconcile_owner_prompts, persistence, epoch)  # no earlier owner's consent survives
     await asyncio.to_thread(recover_queue_moves, runner.session_store, persistence, epoch)

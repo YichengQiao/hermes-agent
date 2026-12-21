@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
@@ -30,17 +30,17 @@ async def native(monkeypatch):
 
 
 @asynccontextmanager
-async def _native_gateway(monkeypatch):
-    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
+async def _native_gateway(monkeypatch, adapter_cls=DiscordAdapter):
+    adapter = adapter_cls(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
+    monkeypatch.setenv(f"{adapter.platform.value.upper()}_ALLOWED_USERS", "42")
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig())
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
 
     async def send(chat_id, content, reply_to=None, metadata=None):
         return SendResult(success=True, message_id="fixture-reply")
 
     monkeypatch.setattr(adapter, "send", send)
-    runner.adapters = {Platform.DISCORD: adapter}
+    runner.adapters = {adapter.platform: adapter}
     authority = await initialize_session_authority(runner, profile_id="default", instance_id="fixture")
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id="42", chat_type="dm", user_id="42")

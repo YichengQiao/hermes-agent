@@ -8,17 +8,24 @@ import sys
 import pytest
 
 from gateway.run_runtime import recover_profile_native_sessions
+from gateway.session import SessionStore
 from gateway.session_automation import reset_and_rehome_messages
 from gateway.session_contract import SessionRef
+from gateway.session_controls import AuthorityConnection
 from gateway.session_results import execution_result
 from hermes_constants import get_hermes_home
 from persistence.core.errors import AuthorityRefusal
+from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.gateway.test_native_fifo_context_exhaustion import _admit, _native_gateway
 
 
-async def _interrupt_reset(boundary):
+async def _interrupt_reset(boundary, held):
     patch = pytest.MonkeyPatch()
-    async with _native_gateway(patch) as native:
+    if boundary == "recovery":
+        # Interrupt startup after the move commits but before it retires the marker.
+        patch.setattr(SessionStore, "clear_pending_rehome", lambda self, entry: os._exit(72))
+    async with _native_gateway(patch, TelegramAdapter) as native:
+        assert boundary != "recovery", "startup did not finish the pending move"
         runner, authority = native.runner, native.authority
         a, b, c = [(await _admit(native, text))[1] for text in "ABC"]
 
@@ -29,6 +36,9 @@ async def _interrupt_reset(boundary):
 
         async def exhaust(event, source, session_key, run_generation):
             assert event.text == "A"
+            if held:
+                await authority.persistence.aio.admissions.hold_queue(
+                    epoch=authority.epoch, session_id=a.ref.session_id, request_ids=["B", "C"])
             entry = runner.session_store.lookup_by_session_key(session_key)
             result = {"failed": True, "compression_exhausted": True, "messages": []}
             execution_result.get()["result"] = result
@@ -41,19 +51,30 @@ async def _interrupt_reset(boundary):
         raise AssertionError("did not reach the interrupted write")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["finish_session_reset", "rehome_queued", "clear_pending_rehome"])
-async def test_restart_finishes_only_the_pending_queue_move(monkeypatch, boundary):
-    home = get_hermes_home()
+async def _crash_child(home, boundary, expected, *, held=False):
     proc = await asyncio.to_thread(
         subprocess.run, [sys.executable, "-c",
                          f"import asyncio; from {__name__} import _interrupt_reset; "
-                         f"asyncio.run(_interrupt_reset({boundary!r}))"],
+                         f"asyncio.run(_interrupt_reset({boundary!r}, {held!r}))"],
         env=dict(os.environ, HERMES_HOME=str(home)), stdin=subprocess.DEVNULL,
         capture_output=True, text=True, timeout=90, check=False)
-    assert proc.returncode == 71, proc.stdout + proc.stderr
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("boundary", "held"), [
+    ("finish_session_reset", False),
+    ("rehome_queued", False),
+    ("clear_pending_rehome", False),
+    pytest.param("rehome_queued", True, id="held-across-two-crashes"),
+])
+async def test_restart_finishes_only_the_pending_queue_move(monkeypatch, boundary, held):
+    home = get_hermes_home()
+    await _crash_child(home, boundary, 71, held=held)
+    if held:
+        await _crash_child(home, "recovery", 72)
     old, b, c = json.loads((home / "before.json").read_text())
-    async with _native_gateway(monkeypatch) as native:
+    async with _native_gateway(monkeypatch, TelegramAdapter) as native:
         authority = native.authority
         admissions = authority.persistence.admissions
         ran = []
@@ -65,6 +86,16 @@ async def test_restart_finishes_only_the_pending_queue_move(monkeypatch, boundar
 
         monkeypatch.setattr(native.runner, "_handle_message_with_agent", turn)
         await recover_profile_native_sessions(native.runner, authority)
+        if held:
+            target = admissions.get(admission_id=b).target_session_id
+            assert (await _admit(native, "B"))[1].admission_id == b
+            assert admissions.queue_hold(session_id=target) == {"B", "C"}
+            await authority._drain(SessionRef(authority.profile_id, target))
+            assert ran == [], "restart released the user's Stop"
+            conn = AuthorityConnection(authority, object(), {"user_id": "human"})
+            reply = await conn.dispatch({"id": 1, "method": "prompt.resume_queue", "params": {"session_id": target}})
+            assert "error" not in reply, reply
+            assert not admissions.queue_hold(session_id=target)
         (_, later), (_, retry) = await asyncio.gather(_admit(native, "D"), _admit(native, "B"))
         assert later.ref.session_id != old
         assert retry.admission_id == b

@@ -968,7 +968,7 @@ async def reset_and_rehome_messages(runner, session_key, old_session_id):
             entry = runner.session_store.lookup_by_session_key(session_key)
             if moving and entry is not None and entry.session_id != old_session_id:
                 authority.failed_rehomes.update((source_id, entry.session_id))
-                logger.exception('Interrupted queue move on %s; restart the gateway to recover', session_key)
+                logger.exception('Interrupted queue move from session %s; restart the gateway to recover', source_id)
             raise
 
     def replace_route():

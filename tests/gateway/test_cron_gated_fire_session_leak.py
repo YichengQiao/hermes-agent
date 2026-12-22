@@ -256,12 +256,12 @@ def _ungated_submit(job, **kwargs):
 
 def test_stalled_suppressed_end_releases_dispatch_guard(owner, monkeypatch):
     import threading
-    import time
     from cron import scheduler, scheduler_pregate
     # The admitted-then-suppressed path an owner without the pre-admission gate still takes (#140222).
     monkeypatch.setattr(scheduler_pregate, 'pregate_and_submit', _ungated_submit)
     jobs = _jobs(owner.home)
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    released_in_time = threading.Event()
     calls = []
 
     async def probe():
@@ -271,7 +271,9 @@ def test_stalled_suppressed_end_releases_dispatch_guard(owner, monkeypatch):
         def stalled(session_id, reason):
             calls.append(session_id)
             entered.set()
-            release.wait(5)
+            # Bound the stall itself. Starting the gate subprocess can take seconds on Windows.
+            if release.wait(2):
+                released_in_time.set()
             try:
                 return end(session_id, reason)
             finally:
@@ -281,14 +283,14 @@ def test_stalled_suppressed_end_releases_dispatch_guard(owner, monkeypatch):
         monkeypatch.setattr(scheduler, '_cron_cleanup_timeout_seconds', lambda: 0.02)
         try:
             _make_due(jobs['gate']['id'])
-            start = time.monotonic()
             assert await asyncio.to_thread(scheduler.tick, verbose=False) == 1
-            assert time.monotonic() - start < 2
             await _settled(authority)
-            assert entered.is_set() and len(calls) == 1
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert len(calls) == 1
             assert jobs['gate']['id'] not in scheduler.get_running_job_ids()
             release.set()
             assert await asyncio.to_thread(finished.wait, 2)
+            assert released_in_time.is_set(), "dispatch guard was held until session cleanup returned"
             assert _counts(owner.home, db)['open_sessions'] == 0
             await _fire(owner, authority, db, jobs['gate'], script='gate', suppressed=True, fallback=True)
             assert len(calls) == 2

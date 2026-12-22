@@ -189,6 +189,34 @@ def test_carrier_restatement_shows_the_request_once(db, monkeypatch):
     _assert_request_shown_once(db, "sid", _ACTIVE_REQUEST)
 
 
+def test_multiple_carriers_before_request_flush_show_the_request_once(db, monkeypatch):
+    """A second compaction can re-state a request whose first durable copy was itself a carrier."""
+    from agent.conversation_compression import _ensure_compressed_has_user_turn
+    from persistence.conversation.messages import NewMessage, stamp_live
+    from tests.agent.test_split_turn_compaction import _tool_group
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    seed_session(db, "sid", "cli")
+    original = _oversized_active_turn(groups=0)
+    original[-1]["message_uid"] = "unflushed-request"
+    monkeypatch.setattr("agent.context_compressor.call_llm", _aux_llm)
+    compressor = _make_compressor()
+    for cycle in range(3):
+        for i in range(10):
+            original.extend(_tool_group(cycle * 10 + i))
+        compacted = compressor.compress(original, current_tokens=90_000, force=True)
+        _ensure_compressed_has_user_turn(original, compacted)
+        stamp_live(compacted, db.messages.compact("sid", [NewMessage.from_live(m) for m in compacted]))
+        assert any(compressor._has_merged_inflight_replay(m) for m in compacted)
+        _assert_request_shown_once(db, "sid", _ACTIVE_REQUEST)
+        original = compacted
+
+    # A new turn with the same words still gets its own slot.
+    seed_messages(db, "sid", {"role": "assistant", "content": "done"}, {"role": "user", "content": _ACTIVE_REQUEST})
+    for surface, texts in _surface_texts(db, "sid").items():
+        assert texts.count(_ACTIVE_REQUEST) == 2, surface
+
+
 _INDENTED = "    def shard():\n        return 1\nInspect every shard and preserve the active request exactly."
 
 

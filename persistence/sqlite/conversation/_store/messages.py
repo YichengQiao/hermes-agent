@@ -1115,11 +1115,12 @@ def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
     uid = row["message_uid"]
     if not uid:
         return key
-    restated = (first_by_uid[u] for u in _restated_uids(row) if u in first_by_uid)
-    if (folded := next(restated, None)) is not None:
+    restated = _restated_uids(row)
+    if (folded := next((first_by_uid[u] for u in restated if u in first_by_uid), None)) is not None:
         return folded
     if row["_compressed_summary"]:
-        return first_by_uid.get(uid, key)
+        # A replay can be the first durable copy of the request. Later carriers absorb its uid.
+        return first_by_uid.setdefault(uid, key) if restated else first_by_uid.get(uid, key)
     first_by_uid.setdefault(uid, key)
     return key
 

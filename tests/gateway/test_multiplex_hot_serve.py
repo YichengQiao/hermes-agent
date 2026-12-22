@@ -225,6 +225,42 @@ async def test_parked_profile_boot_and_reconcile(tmp_path, monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+async def test_waiting_reconcile_refuses_old_name_after_rename(tmp_path, monkeypatch):
+    runner, home = _runner(tmp_path, monkeypatch)
+    _mkprofile(home, "worker", "DISCORD_BOT_TOKEN=worker-token\n")
+    _mkprofile(home, "sibling", "DISCORD_BOT_TOKEN=sibling-token\n")
+    with patch("hermes_cli.profiles.get_active_profile_name", return_value="default"):
+        _boot(runner, home)
+        await runner._start_secondary_profile_adapters()
+        sibling = runner._profile_adapters["sibling"][Platform.DISCORD]
+        renamed = _mkprofile(home, "renamed", "DISCORD_BOT_TOKEN=worker-token\n")
+
+        # Queue the control request while the rename holds the lock but still serves the old name.
+        started = asyncio.Event()
+
+        async def request():
+            started.set()
+            return await runner.answer_platform_reconcile("worker")
+
+        async with runner._reconcile_lock():
+            pending = asyncio.create_task(request())
+            await started.wait()
+            current = dict(runner._served_profile_homes)
+            del current["worker"]
+            await runner._apply_profile_changes(
+                current, ["renamed"], ["worker"], [], reason="watcher", live={**current, "renamed": renamed})
+
+        refusal = {"applied": False, "error": "profile 'worker' is not served by this gateway"}
+        assert await pending == refusal
+        # An already unknown name must not queue behind a slow apply and time out as pending.
+        async with runner._reconcile_lock():
+            assert await asyncio.wait_for(runner.answer_platform_reconcile("worker"), timeout=1) == refusal
+        assert runner.platform_change_ledger.drain("worker") is None
+        assert (await runner.reconcile_profile_platforms("renamed", reason="plugin-loaded"))["applied"]
+        assert runner._profile_adapters["sibling"][Platform.DISCORD] is sibling
+
+
+@pytest.mark.asyncio
 async def test_profile_control_verbs_round_trip_and_refusals(tmp_path, monkeypatch):
     from gateway import run_profile_reconcile as verbs
     runner, home = _runner(tmp_path, monkeypatch)

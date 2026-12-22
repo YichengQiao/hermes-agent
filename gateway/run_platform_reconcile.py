@@ -218,6 +218,10 @@ def _receipt(profile: str, started, restarted, stopped, states: dict, reasons: d
             "installed": list(installed)}
 
 
+def _not_served_error(profile_name: str) -> dict:
+    return {"applied": False, "error": f"profile '{profile_name}' is not served by this gateway"}
+
+
 def _unserved_receipt(profile: str, stopped) -> dict:
     """The answer for a profile its own apply parked (a config the multiplexer refuses) or dropped:
     nothing of it runs any more; ``stopped`` is what ran before."""
@@ -507,7 +511,7 @@ class GatewayPlatformReconcileMixin:
             return {"applied": False, "error": SESSIONS_ONLY_RECONCILE_ERROR}
         if profile_name not in (None, primary):
             if (self._served_profile_homes or {}).get(profile_name) is None:
-                return {"applied": False, "error": f"profile '{profile_name}' is not served by this gateway"}
+                return _not_served_error(profile_name)
             async with self._reconcile_lock():
                 return await self._reconcile_secondary_locked(profile_name, reason)
         async with self._reconcile_lock():
@@ -539,8 +543,11 @@ class GatewayPlatformReconcileMixin:
         return receipt
 
     async def _reconcile_secondary_locked(self, profile_name: str, reason: str) -> dict:
-        _result, receipts = await self._apply_profile_diff(
-            dict(self._served_profile_homes or {}), [], [], [profile_name], reason=reason)
+        # A watcher or control request may have removed or renamed the profile while we waited.
+        current = dict(self._served_profile_homes or {})
+        if current.get(profile_name) is None:
+            return _not_served_error(profile_name)
+        _result, receipts = await self._apply_profile_diff(current, [], [], [profile_name], reason=reason)
         return receipts[profile_name]
 
     # ── named-profile receipts (``_apply_profile_diff`` brackets every named-profile apply) ──────────

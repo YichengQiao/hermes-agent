@@ -211,6 +211,14 @@ class InMemoryUsageRepository:
         # Equal-time writes prefer the route inserted later.
         return routes[max(enumerate(main_loop), key=lambda item: (last_write[item[1]], item[0]))[1]]
 
+    def main_models_by_session(self, session_ids: tuple[SessionId, ...]) -> Mapping[SessionId, tuple[str, ...]]:
+        requested = set(session_ids)
+        models: dict[SessionId, set[str]] = {}
+        for sid, (task, model, *_) in self._tables(self._backend.scope)["routes"]:
+            if sid in requested and task is None and model and model != "unknown":
+                models.setdefault(SessionId(sid), set()).add(model)
+        return {sid: tuple(sorted(names)) for sid, names in models.items()}
+
     def usage_totals(self, query: UsageTotalsQuery = UsageTotalsQuery()) -> UsageTotals:
         scope = self._backend.scope
         tokens, cost = 0, 0.0

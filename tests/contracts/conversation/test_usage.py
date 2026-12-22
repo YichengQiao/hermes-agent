@@ -224,6 +224,29 @@ def test_queued_delta_backfills_a_missing_row_with_its_source(backend, scope_a):
     assert ghost.source == "cli" and ghost.api_call_count == 2
 
 
+def test_main_models_by_session_only_reports_recorded_main_routes(backend, scope_a, scope_b):
+    """CONTRACT: distinct main models per requested id, never another scope, session or auxiliary task."""
+    store = backend.open(scope_a)
+    other = backend.open(scope_b)
+    first, second, unused = SessionId("first"), SessionId("second"), SessionId("unused")
+    for sid in (first, second, unused):
+        store.sessions.create(NewSession(session_id=sid, source="cli"))
+    other.sessions.create(NewSession(session_id=first, source="cli"))
+    other.usage.queue_usage(first, UsageDelta(route=BillingRoute("private"), api_call_count=1))
+    for route in (ROUTE_B, ROUTE_A, BillingRoute("model-a", "other")):
+        store.usage.queue_usage(first, UsageDelta(route=route, api_call_count=1))
+    store.usage.record_auxiliary_usage(first, "vision", model="image-model")
+    store.usage.queue_usage(second, UsageDelta(route=BillingRoute("local"), api_call_count=1))
+    store.usage.queue_usage(unused, UsageDelta(route=BillingRoute(None, "provider"), api_call_count=1))
+    assert store.usage.main_models_by_session(()) == {}
+    assert store.usage.main_models_by_session((first, first, unused, SessionId("absent"))) == {
+        first: ("model-a", "model-b"),
+    }
+    assert store.usage.main_models_by_session((first, second)) == {
+        first: ("model-a", "model-b"), second: ("local",),
+    }
+
+
 def test_turn_route_task_counts_in_the_session_but_never_becomes_the_recent_route(backend, scope_a):
     """CONTRACT: a delta carrying a per-turn route ``task`` adds to the session counters, lands in its own attribution row summed by ``auxiliary_usage_by_task``, and never becomes the recent route."""
     store_a = backend.open(scope_a)

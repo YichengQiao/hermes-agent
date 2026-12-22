@@ -2,6 +2,7 @@
 
 
 from __future__ import annotations
+import json
 import time
 from typing import Any, Optional
 from persistence.sqlite._holder import StoreHolder
@@ -269,6 +270,23 @@ def record_auxiliary_usage(
                 (own_profile, session_id))
         _record_model_usage(holder, conn, session_id, task=task, **usage)
     holder._execute_write(_write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+
+
+def main_models_by_session(holder: StoreHolder, session_ids: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+    if not session_ids:
+        return {}
+    holder.flush_for_read()
+    rows = holder._read_all(
+        """SELECT DISTINCT session_id, model FROM session_model_usage
+           WHERE session_id IN (SELECT value FROM json_each(?))
+             AND task = '' AND model NOT IN ('', 'unknown')
+           ORDER BY session_id, model""",
+        (json.dumps(session_ids),),
+    )
+    models: dict[str, list[str]] = {}
+    for row in rows:
+        models.setdefault(row["session_id"], []).append(row["model"])
+    return {sid: tuple(names) for sid, names in models.items()}
 
 
 def auxiliary_usage_by_task(holder: StoreHolder, session_id: str) -> dict[str, dict[str, float]]:

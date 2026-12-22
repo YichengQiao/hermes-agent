@@ -168,6 +168,14 @@ class UsageRepository(Protocol):
         """Drain the usage queue (not waiting on a thread running an event loop), then the most recently recorded main-loop attribution row: no task, model not ``unknown``, provider not empty, newest ``last_seen`` with ties to the row created later. ``None`` when there is none."""
         ...
 
+    def main_models_by_session(self, session_ids: tuple[SessionId, ...]) -> Mapping[SessionId, tuple[str, ...]]:
+        """Distinct known main-loop models in lexical order per requested session, omitting empty results.
+
+        Flush like recent_route. Include routes without a provider, exclude tasks and never expand a lineage.
+        These are usage records for whole sessions and cannot identify the author of a message.
+        """
+        ...
+
     def usage_totals(self, query: UsageTotalsQuery = UsageTotalsQuery()) -> UsageTotals:
         """One read over root sessions with at least ``min_message_count`` messages, archived ones only with ``include_archived``. The usage queue is not drained first."""
         ...

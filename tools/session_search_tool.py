@@ -415,7 +415,7 @@ def _session_link(session_id: str, profile: str | None = None) -> str:
 def _discovery_entry(lineage_root: Optional[str], **fields) -> dict[str, Any]:
     """Canonical key order; ``parent_session_id`` set when the hit lives in a child."""
     entry = {k: fields[k] for k in (
-        "session_id", "when", "source", "model", "title", "matched_role", "match_message_id", "snippet",
+        "session_id", "when", "source", "current_model", "title", "matched_role", "match_message_id", "snippet",
         "bookend_start", "messages", "bookend_end", "messages_before", "messages_after", "detail")}
     if lineage_root and lineage_root != entry["session_id"]:
         entry["parent_session_id"] = lineage_root
@@ -530,7 +530,9 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
         lineage_root, session_id=session_id,
         when=_format_timestamp(session_meta.started_at if session_meta else None),
         source=session_meta.source if session_meta else "unknown",
-        model=(session_meta and session_meta.model) or "unknown",
+        current_model=redact_derived_text(
+            session_meta.model if session_meta and session_meta.session_id == session_id else None
+        ) or "unknown",
         title=title, matched_role="session_title", match_message_id=anchor_id,
         snippet=f"Session title matched: {title}",
         bookend_start=shape(view and view.bookend_start, messages[:3]),
@@ -543,6 +545,17 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
 def _discover_payload(persistence, query: str, detail: str, results: list, **extra) -> str:
     """Discovery response; notes FTS backfill progress so the agent can explain thin
     results instead of treating them as ground truth."""
+    if results:
+        # Only look up the sessions that survived scope checks, filtering and ranking.
+        ids = tuple(dict.fromkeys(entry["session_id"] for entry in results))
+        usage = _quiet(lambda: persistence.usage.main_models_by_session(ids), {}, "model usage lookup failed")
+        for entry in results:
+            if models := usage.get(entry["session_id"]):
+                entry["models_used"] = [redact_derived_text(name) for name in models]
+        extra["model_note"] = (
+            "current_model is the session setting. models_used lists recorded main-loop models. "
+            "Neither identifies which model wrote individual messages."
+        )
     status = _quiet(lambda: persistence.search.search_index_rebuild_status(), None, "fts_rebuild_status failed")
     rebuild = {} if status is None else {"index_rebuild": {"percent": status.percent, "note": (
         f"The search index is rebuilding in the background ({status.percent}% done, "
@@ -604,14 +617,14 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
         return None
     # Hydrate when/title from the session that owns the hit — a long-lived gateway
     # lineage's root can be months older than the matched conversation (#103184).
-    session_meta, full = (_get_session_meta(persistence, hit_sid) or _get_session_meta(persistence, lineage_root),
-                          result_detail == "full")
+    owner = _get_session_meta(persistence, hit_sid)
+    session_meta, full = owner or _get_session_meta(persistence, lineage_root), result_detail == "full"
     anchor = next((m for m in view.window if m.id == msg_id), None)
     return _discovery_entry(
         lineage_root, session_id=hit_sid,
         when=_format_timestamp((session_meta.started_at if session_meta is not None else None) or hit.session_started),
         source=(session_meta and session_meta.source) or hit.source,
-        model=(session_meta and session_meta.model) or hit.model or "unknown",
+        current_model=redact_derived_text((owner and owner.model) or hit.model) or "unknown",
         title=redact_derived_text(session_meta.title if session_meta else None) or None,
         matched_role=hit.role, match_message_id=msg_id,
         snippet=_derived_snippet(hit.snippet, anchor),

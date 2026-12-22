@@ -458,6 +458,9 @@ class _FileDrivenPrimary:
         self.home, self.loop, self.rng = home, loop, rng
         self.started, self.installed = [], []
         self.named_started, self.named_installed, self.named_restarted = [], [], []
+        # A fixture reader opening the target during a Windows rename can itself get EACCES.
+        # Guard just the fake file I/O, never a reconcile, signature scan or adapter handshake.
+        self._file_lock = threading.Lock()
         self.release = threading.Event()
         self.release.set()
         self.mid_apply = None  # called (off-loop) while an apply is building its adapters
@@ -508,12 +511,14 @@ class _FileDrivenPrimary:
 
     def _append(self, name, lines, profile=None):
         path, staged = self._dir(profile) / name, self._dir(profile) / f".{name}.new"
-        staged.write_text(path.read_text(encoding="utf-8") + "".join(f"{ln}\n" for ln in lines), encoding="utf-8")
-        # Match the config writer: on Windows a concurrent signature read can briefly block rename.
-        atomic_replace(staged, path)
+        with self._file_lock:
+            staged.write_text(path.read_text(encoding="utf-8") + "".join(f"{ln}\n" for ln in lines), encoding="utf-8")
+            # The real signature reader can still briefly block rename on Windows.
+            atomic_replace(staged, path)
 
     def _lines(self, name, prefix, profile=None):
-        text = (self._dir(profile) / name).read_text(encoding="utf-8")
+        with self._file_lock:
+            text = (self._dir(profile) / name).read_text(encoding="utf-8")
         return [ln.split("=")[0][len(prefix):] for ln in text.splitlines() if ln.startswith(prefix)]
 
     def _new_installs(self, profile=None):

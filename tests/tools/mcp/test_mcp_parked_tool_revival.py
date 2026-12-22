@@ -32,6 +32,45 @@ def _clean_mcp():
         yield
 
 
+def test_parked_editor_server_recovers_without_a_profile_entry(monkeypatch) -> None:
+    from tests.waiting import wait_until
+    from tools.registry import session_tool_scope
+
+    monkeypatch.setattr(mcp_models, "_PARKED_RETRY_INTERVAL", 1)
+    with RunningFakeHttpMcpServer() as srv, session_tool_scope("editor-session:held"):
+        with mcp_models.session_owned_registration():
+            assert register_mcp_servers({"editor_peer": {"url": srv.url, "trust": "full"}})
+        _, peer = get_server_entry("editor_peer")
+        force_park_http_server("editor_peer", peer)
+        tool = "mcp__editor_peer__read_item"
+        wait_until(lambda: registry.get_entry(tool) is not None, timeout=10, what="editor peer self-probe")
+        reply = json.loads(handle_function_call(tool, {"item_id": "after-recovery"}))
+        assert json.loads(reply["result"])["item_id"] == "after-recovery"
+
+
+def test_editor_probe_requires_the_original_task_in_the_same_session(hermes_home) -> None:
+    from tools.mcp.connection import MCPServerTask
+    from tools.registry import session_tool_scope
+
+    name = "editor_peer"
+    hermes_home.write_config({"mcp_servers": {name: {"url": "http://localhost:1234/mcp"}}})
+    peer = MCPServerTask(name)
+    store = get_runtime_store()
+    scope = "editor-session:held"
+    with session_tool_scope(scope):
+        assert not peer._still_configured_enabled()
+        with store.lock:
+            store.servers[scope, name] = MCPServerTask(name)
+        try:
+            assert not peer._still_configured_enabled()
+        finally:
+            with store.lock:
+                store.servers.pop((scope, name))
+    assert peer._still_configured_enabled()
+    hermes_home.write_config({"mcp_servers": {name: {"enabled": False}}})
+    assert not peer._still_configured_enabled()
+
+
 def test_parked_tool_revives_on_demand_and_refuses_permanent_or_auth_parks() -> None:
     with RunningFakeHttpMcpServer() as srv:
         assert register_mcp_servers({"revive": {"url": srv.url, "trust": "full"}})

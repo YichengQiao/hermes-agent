@@ -594,6 +594,12 @@ class MCPServerTask:
             return False
 
     def _still_configured_enabled(self) -> bool:
+        # Editor servers belong to the session, so they never appear in the profile's
+        # mcp_servers. Only the task still held by that session may probe for recovery.
+        scope = _models._mcp_registry_scope()
+        if scope and scope.startswith("editor-session:") and _models._is_session_tool_scope(scope):
+            with _store.lock:
+                return _store.servers.get((scope, self.name)) is self
         try:
             entry = (_mcp_config._load_mcp_config() or {}).get(self.name)
             if entry is None:

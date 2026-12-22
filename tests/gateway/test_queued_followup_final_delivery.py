@@ -123,3 +123,62 @@ async def test_refused_queued_send_leaves_the_completion_send_as_the_fallback(mo
     assert not result.get("already_sent")
 
     assert await _completion_seam(adapter, result, final) == final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup_refused", [False, True])
+async def test_queued_partial_final_resumes_once(monkeypatch, tmp_path, followup_refused):
+    """A queued turn and normal completion must not both send the head before the timer fires."""
+    import time
+
+    from gateway import delivery_ledger as ledger
+    from gateway.platforms.base_split_send import send_split
+
+    monkeypatch.setattr(ledger, "_db_path", lambda: tmp_path / "deliveries.db")
+    monkeypatch.setattr(ledger, "ledger_enabled", lambda: True)
+    monkeypatch.setattr(ledger, "_PARTIAL_SENDS", {})
+    monkeypatch.setattr(ledger, "_owner_stamp", lambda: (123, 456))
+    attempts, accepted = [], []
+
+    class SplitAdapter(_DocCaptureAdapter):
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            async def send_chunk(chunk, index):
+                attempts.append(chunk)
+                if len(attempts) == 2:
+                    return SendResult(success=False, error="flood_control:120.0", retry_after=120)
+                accepted.append(chunk)
+                return SendResult(success=True, message_id=str(len(attempts)))
+
+            return await send_split(content.split(), send_chunk)
+
+    final = "one two three"
+    if followup_refused:
+        adapter, result = await _run_with_refused_followup(
+            monkeypatch, tmp_path, _agent_returning(final), SplitAdapter,
+        )
+    else:
+        adapter, result = await _run_with_agent(
+            monkeypatch, tmp_path, _agent_returning(final), session_id="sess-admitted",
+            pending_text="continue", adapter_cls=SplitAdapter,
+        )
+    assert attempts == ["one", "two"]
+    assert accepted == ["one"]
+    assert ledger.pending_retries()
+    assert not ledger.sweep_failed_for_runtime("telegram")
+
+    # Use the same final-send bracket the caller uses if completion returns a body.
+    # An admitted follow-up replaces the first result. Only a refused one hands it back.
+    if followup_refused and (body := await _completion_seam(adapter, result, final)):
+        source = SessionSource(
+            platform=adapter.platform, chat_id="-1001", chat_type="group", thread_id="17585",
+        )
+        await adapter.send_final_ledgered(
+            MessageEvent(text="hello", source=source), _SESSION_KEY, body, {}, reply_to=None,
+        )
+    assert accepted == ["one"], attempts
+
+    (row,) = ledger.sweep_failed_for_runtime("telegram", now=time.time() + 200)
+    resumed = await GatewayRunner._send_obligation(adapter, row, row["marker"] + row["content"])
+    assert resumed.success
+    assert attempts == ["one", "two", "two", "three"]
+    assert accepted == ["one", "two", "three"]

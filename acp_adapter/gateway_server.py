@@ -198,6 +198,22 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 raise self._failure
             return self._gateway
 
+    async def _resume_held(self, gateway, session_id):
+        """Restore borrowed servers only while they still match the owner's selection."""
+        from hermes_cli.gateway_client import GatewayRPCError
+        editor = self._editor_mcp.get(session_id)
+        if editor is not None:
+            try:
+                return await gateway.rpc("session.resume", session_id=session_id, editor=editor)
+            except GatewayRPCError as exc:
+                if str(exc) != "acp_mcp_policy_conflict":
+                    raise
+                # Another viewer replaced or removed the servers. Automatic recovery must
+                # follow that choice. A concurrent explicit load may already have newer data.
+                if self._editor_mcp.get(session_id) is editor:
+                    self._editor_mcp.pop(session_id)
+        return await gateway.rpc("session.resume", session_id=session_id)
+
     async def _reattach(self, gateway):
         """Subscribe a replacement connection to every session this editor holds.
 
@@ -206,9 +222,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         editor's borrowed MCP servers are re-attached because a restarted owner has none."""
         from hermes_cli.gateway_client import GatewayRPCError
         for session_id in list(self._snapshots):
-            params = {"editor": self._editor_mcp[session_id]} if session_id in self._editor_mcp else {}
             try:
-                snapshot = await gateway.rpc("session.resume", session_id=session_id, **params)
+                snapshot = await self._resume_held(gateway, session_id)
             except GatewayRPCError:
                 # A definitive refusal for this session (deleted, retired) must not keep the
                 # editor's other sessions offline; its next prompt reports not_found.
@@ -1307,10 +1322,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         """What a replay gap changes in the projection; True when the frame is consumed here."""
         if kind == "session.replay_gap":
             # Re-attach that session alone (a refusal still fails the pump: the next call redials).
-            params = {"editor": self._editor_mcp[sid]} if sid in self._editor_mcp else {}
             resume_gen = self._resumes.get(sid, 0) + 1
             self._resumes[sid] = resume_gen
-            snapshot = await self._gateway.rpc("session.resume", session_id=sid, **params)
+            snapshot = await self._resume_held(self._gateway, sid)
             if not await self._adopt(sid, snapshot, resume_gen):
                 return True
             if self._is_closed(sid):

@@ -11,7 +11,7 @@ from websockets.asyncio.server import serve
 
 import acp_adapter.gateway_server as server
 from acp_adapter.gateway_server import GatewayACPAgent
-from hermes_cli.gateway_client import GatewayClient
+from hermes_cli.gateway_client import GatewayClient, GatewayRPCError
 
 
 class Owner:
@@ -123,3 +123,69 @@ async def test_a_recovered_snapshot_repaints_the_sessions_edit_mode(path):
     finally:
         for task in agent._background:
             task.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["reconnect", "gap"])
+async def test_recovery_follows_the_owner_after_another_viewer_removes_editor_servers(path):
+    agent = GatewayACPAgent()
+    agent._snapshots["s"] = {"pending": [], "replay_epoch": "old"}
+    editor = {"mcp_servers": [{"name": "removed"}]}
+    agent._editor_mcp["s"] = editor
+    resumes = []
+
+    async def rpc(method, **params):
+        if method == "config.set":
+            return {}
+        assert method == "session.resume"
+        resumes.append(params)
+        if "editor" in params:
+            raise GatewayRPCError("acp_mcp_policy_conflict")
+        return {"session_id": "s", "pending": [], "replay_epoch": "new", "last_sequence": 1}
+
+    agent._gateway = AsyncMock()
+    agent._gateway.rpc.side_effect = rpc
+    if path == "reconnect":
+        await agent._reattach(agent._gateway)
+    else:
+        await agent._gap_guard("session.replay_gap", "s", None)
+    assert agent._snapshots["s"]["replay_epoch"] == "new"
+    # The next reconnect must not offer the rejected list again.
+    await agent._reattach(agent._gateway)
+    assert resumes == [{"session_id": "s", "editor": editor}, {"session_id": "s"}, {"session_id": "s"}]
+
+
+@pytest.mark.asyncio
+async def test_replay_gap_does_not_retry_an_editor_permission_refusal():
+    agent = GatewayACPAgent()
+    agent._snapshots["s"] = {"pending": []}
+    agent._editor_mcp["s"] = {"mcp_servers": [{"name": "held"}]}
+    agent._gateway = AsyncMock()
+    agent._gateway.rpc.side_effect = GatewayRPCError("permission_denied")
+    with pytest.raises(GatewayRPCError, match="permission_denied"):
+        await agent._gap_guard("session.replay_gap", "s", None)
+    agent._gateway.rpc.assert_awaited_once_with("session.resume", session_id="s", editor=agent._editor_mcp["s"])
+
+
+@pytest.mark.asyncio
+async def test_late_editor_conflict_keeps_the_selection_from_a_new_load():
+    agent = GatewayACPAgent()
+    agent._snapshots["s"] = {"pending": []}
+    old = {"mcp_servers": [{"name": "old"}]}
+    new = {"mcp_servers": [{"name": "new"}]}
+    agent._editor_mcp["s"] = old
+    offered = []
+
+    async def rpc(method, *, session_id, editor=None):
+        assert method == "session.resume"
+        offered.append(editor)
+        if editor == old:
+            agent._editor_mcp[session_id] = new  # A session/load completed during the RPC.
+            raise GatewayRPCError("acp_mcp_policy_conflict")
+        return {"session_id": session_id, "pending": []}
+
+    agent._gateway = AsyncMock()
+    agent._gateway.rpc.side_effect = rpc
+    for _ in range(2):
+        await agent._gap_guard("session.replay_gap", "s", None)
+    assert offered == [old, None, new]

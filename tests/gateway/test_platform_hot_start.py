@@ -20,6 +20,7 @@ from tests.waiting import wait_until
 from tests.fixtures.child_env import hermes_child_env
 from hermes_cli.profile_env import invalidate_env_file_cache
 from tests.loopback_ports import listen_port as _free_port
+from utils import atomic_replace
 
 
 def _reconcile(root, params=None):
@@ -499,7 +500,7 @@ class _FileDrivenPrimary:
         self.parked = []
         runner._note_served_profiles(homes)
 
-    def edit(self, line, profile=None):  # whole-file replace, as config writers do: a racing read sees before or after
+    def edit(self, line, profile=None):
         self._append(".env", [line], profile)
 
     def _dir(self, profile):
@@ -508,7 +509,8 @@ class _FileDrivenPrimary:
     def _append(self, name, lines, profile=None):
         path, staged = self._dir(profile) / name, self._dir(profile) / f".{name}.new"
         staged.write_text(path.read_text(encoding="utf-8") + "".join(f"{ln}\n" for ln in lines), encoding="utf-8")
-        os.replace(staged, path)
+        # Match the config writer: on Windows a concurrent signature read can briefly block rename.
+        atomic_replace(staged, path)
 
     def _lines(self, name, prefix, profile=None):
         text = (self._dir(profile) / name).read_text(encoding="utf-8")

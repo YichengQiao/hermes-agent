@@ -420,6 +420,7 @@ def _is_host_side_env(env) -> bool:
 def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUBDIR, exclusive: bool = False):
     """Write host-side to $HERMES_HOME/<subdir> (default cache/spillover); returns path str or None.
 
+    A spill can take another name on collision. With ``exclusive=True`` only the requested name is valid.
     The write is read back and compared byte-for-byte before the caller tells the model "Full
     output saved": a partially-flushed or corrupted file (quota, ENOSPC race) fails closed to the
     bounded inline truncation instead of referencing an archive that silently lost bytes.
@@ -431,14 +432,24 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
         spill_dir = get_hermes_home() / subdir
         spill_dir.mkdir(parents=True, exist_ok=True)
         path = spill_dir / filename
-        with open(path, "xb" if exclusive else "wb") as fh:  # exclusive: never overwrite another original
+        # Call ids repeat across turns and processes. Claim the familiar name atomically:
+        # an earlier transcript may still point at it even after a session restart (#133892).
+        try:
+            stream = open(path, "xb")
+        except FileExistsError:
+            if exclusive:  # prune callers already chose the exact name their stub will use
+                raise
+            filename = f"{uuid4().hex}{path.suffix}"
+            path = spill_dir / filename
+            stream = open(path, "xb")
+        with stream as fh:
             created = True
             fh.write(data)
         persisted_size = os.stat(path).st_size
         # Size first (cheap), then the bytes: the content is already in memory.
         exact = persisted_size == len(data) and path.read_bytes() == data
     except OSError as exc:
-        if exclusive and created:
+        if created:
             try:
                 path.unlink()
             except OSError as cleanup_error:
@@ -973,6 +984,11 @@ def spill_session_text(content: str) -> str | None:
     return path if _write_to_sandbox(content, path, env) else None
 
 
+def _sandbox_spill_filename(tool_use_id: str) -> str:
+    """A sandbox has no shared host-side name reservation, so give every write its own path."""
+    return _safe_result_filename(f"{tool_use_id}_{uuid4().hex}")
+
+
 def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     """Write content into the sandbox via env.execute(); True on success. Content goes through
     stdin, not the command string: Linux ``MAX_ARG_STRLEN`` caps one argv element at 128 KB,
@@ -1085,7 +1101,7 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
         visible = _sandbox_visible_spillover_path(host_path, env) if host_path else None
         if visible is not None:
             return _persisted(visible, f" [host: {host_path}]")
-        remote_path = f"{_resolve_storage_dir(env)}/{filename}"
+        remote_path = f"{_resolve_storage_dir(env)}/{_sandbox_spill_filename(tool_use_id)}"
         try:
             if _write_to_sandbox(persisted_content, remote_path, env):
                 return _persisted(remote_path)
@@ -1120,7 +1136,7 @@ def _persist_hosted(content: str, tool_use_id: str, env) -> str | None:
     if env is None:
         return ""
     stem = hashlib.sha256(sandbox_key.encode("utf-8")).hexdigest()[:16]
-    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{_safe_result_filename(tool_use_id)}"
+    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{_sandbox_spill_filename(tool_use_id)}"
     try:
         return remote_path if _write_to_sandbox(content, remote_path, env) else ""
     except Exception:  # health: allow BLE001 -- a backend's failure falls back to inline truncation, logged with its traceback

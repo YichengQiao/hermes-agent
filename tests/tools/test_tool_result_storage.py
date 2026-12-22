@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -294,11 +295,11 @@ class TestMaybePersistToolResult:
             threshold=30_000,
         )
         cmd = env.execute.call_args_list[1][0][0]
-        target = cmd.split("cat > ", 1)[1].split(" <<", 1)[0]
-
-        from tools.results import STORAGE_DIR
+        # The sandbox command quotes the destination even for a plain Windows temp path.
+        target, = shlex.split(cmd.split("cat > ", 1)[1])
 
         assert f"Full output saved to: {STORAGE_DIR}/outside_whoami_x_" in result
+        assert target == extract_persisted_path(result)
         assert f"{STORAGE_DIR}/../" not in result
         assert target.startswith(f"{STORAGE_DIR}/outside_whoami_x_")
         assert "/../" not in target
@@ -413,6 +414,52 @@ class TestSpillover:
         monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
         yield
 
+    def test_reused_call_id_keeps_each_spill_readable(self):
+        from pathlib import Path
+        from session_rules.media import spillover_names_in_text
+
+        bodies = [json.dumps({"items": [i] * 2000, "cursor": i}) for i in range(3)]
+        stubs = [maybe_persist_tool_result(body, "mcp_list", "page", threshold=1000) for body in bodies]
+        paths = [Path(extract_persisted_path(stub)) for stub in stubs]
+        assert paths[0] == get_spillover_dir() / "page.txt"
+        assert [p.read_bytes() for p in paths] == [body.encode() for body in bodies]
+        assert spillover_names_in_text(*stubs) == {p.name for p in paths}
+
+    def test_spill_racing_another_writer_preserves_the_winner(self, monkeypatch):
+        from pathlib import Path
+
+        first = get_spillover_dir() / "race.txt"
+
+        def concurrent_open(path, mode):
+            # Another process claims the name after selection but before this writer opens it.
+            if path == first and not first.exists():
+                first.write_bytes(b"first result")
+            return open(path, mode)
+
+        monkeypatch.setattr("tools.results.open", concurrent_open, raising=False)
+        stub = maybe_persist_tool_result("second result", "terminal", "race", threshold=0)
+        assert first.read_bytes() == b"first result"
+        assert Path(extract_persisted_path(stub)).read_bytes() == b"second result"
+
+    @pytest.mark.parametrize("hosted", [False, True])
+    def test_reused_call_id_does_not_replace_sandbox_spills(self, monkeypatch, hosted):
+        from terminal_backends import hosted_scope
+
+        env = MagicMock()
+        env.get_temp_dir.return_value = "/tmp"
+        monkeypatch.setattr(hosted_scope, "current_sandbox_key", lambda: "sandbox" if hosted else "")
+        monkeypatch.setattr("tools.results._sandbox_visible_spillover_path", lambda *a: None)
+        saved = {}
+
+        def write(content, path, env):
+            saved[path] = content
+            return True
+
+        monkeypatch.setattr("tools.results._write_to_sandbox", write)
+        bodies = ["earlier", "later"]
+        stubs = [maybe_persist_tool_result(body, "terminal", "repeat", env=env, threshold=0) for body in bodies]
+        assert [saved[extract_persisted_path(stub)] for stub in stubs] == bodies
+
     def test_env_none_persists_to_spillover(self):
         """No active sandbox env (MCP-only / cron session) must persist
         host-side instead of inline-truncating — the guglielmo bundle bug."""
@@ -489,7 +536,9 @@ class TestSpillover:
             threshold=30_000,
         )
         assert PERSISTED_OUTPUT_TAG in result
-        assert "/tmp/hermes-results/tc_remote_2.txt" in result
+        saved = extract_persisted_path(result)
+        assert saved.startswith("/tmp/hermes-results/tc_remote_2_") and saved.endswith(".txt")
+        assert f"cat > {saved}" in env.execute.call_args_list[1][0][0]
         assert env.execute.call_count == 3
         # Host canonical copy exists regardless.
         assert (get_spillover_dir() / "tc_remote_2.txt").exists()

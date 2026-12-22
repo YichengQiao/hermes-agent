@@ -14,7 +14,7 @@ gateway's untrusted tag, as connector dispatch does; the guardrail-order test st
 guardrail observation; the queued-repeat test seeds the real guardrail and holds the third worker until the
 first call's completion callback; the spill test stands in for the subdirectory hint tracker; the refused-rewrite tests
 make the store refuse its in-place rewrite, and the spill-file one runs the real spill at a lower threshold
-with a file write that fails after its truncate; the raising-commit test makes
+with a file write that fails after opening its destination; the raising-commit test makes
 ``_tool_result_content_for_active_model`` raise and lowers ``_MAX_TOOL_WORKERS``; the late-start test
 lowers ``_MAX_TOOL_WORKERS``, moves the executor's monotonic clock past the batch deadline and holds the
 turn thread in a completion callback. The
@@ -271,7 +271,7 @@ def test_a_guardrail_rewrite_the_store_refuses_leaves_the_live_row_as_stored(tmp
 
 def test_a_rebuilt_row_whose_spill_fails_leaves_the_stored_rows_spill_file_whole(tmp_path, monkeypatch):
     # B's oversized result is spilled, stored ahead of A, then noted by the guardrail once A lands. The
-    # rebuild's spill write fails after truncating its file, and the store refuses the rewrite: the file
+    # rebuild's spill write fails after opening its file, and the store refuses the rewrite: the file
     # B's stored preview points at must still hold B's result.
     calls = _calls("A", "B")
     agent, db, messages = _seeded(tmp_path, "spill-kept", calls)
@@ -283,9 +283,9 @@ def test_a_rebuilt_row_whose_spill_fails_leaves_the_stored_rows_spill_file_whole
     def refuse(session_id, *_args, **_kwargs):
         raise TurnLeaseLost(session_id)
 
-    def failing_open(path, mode="r", *args, **kwargs):  # ENOSPC after the truncate, on every later B write
+    def failing_open(path, mode="r", *args, **kwargs):  # ENOSPC after open on every later B write
         handle = open(path, mode, *args, **kwargs)
-        if mode == "wb" and Path(path).name.startswith("call_B"):
+        if handle.writable() and Path(path).name.startswith("call_B"):
             b_writes.append(Path(path).name)
             if len(b_writes) > 1:
                 handle.close()

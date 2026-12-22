@@ -413,7 +413,7 @@ class GatewayNotificationsMixin:
         metadata: Optional[Dict[str, Any]] = None, event_message_id: Optional[str] = None,
         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
-    ) -> bool:
+    ) -> Optional[bool]:
         """Deliver a queued response using the normal text+attachment split.
 
         ``session_key`` lets the text send record a delivery-ledger obligation like the normal final
@@ -423,10 +423,12 @@ class GatewayNotificationsMixin:
 
         Returns whether the caller may treat this turn's final as delivered. True: the stream had
         already delivered it, the reconcile edit landed, the send succeeded, or there was nothing
-        textual to send. False: the send was REFUSED (flood control, dead transport) — the caller
+        textual to send. None: the ledger is recovering a partially delivered final. Do not
+        claim success or start another send. False: the send was refused and the caller
         must leave the normal completion send as the fallback, or the user gets nothing. A connector
         DECLINE returns True: that destination is not approved and must not be re-sent."""
         from gateway.run import _strip_response_attachments_for_direct_send
+        pending = False
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:
@@ -468,20 +470,20 @@ class GatewayNotificationsMixin:
                     _sent = await self._send_queued_final_text(
                         adapter, source, text_content, metadata, event_message_id, session_key,
                         inbound_message_id)
-                    if not getattr(_sent, "success", False):
-                        # The text never landed. Report it undelivered and skip the attachments too:
+                    pending = getattr(_sent, "partial_redelivery_pending", False) is True
+                    if not pending and not getattr(_sent, "success", False):
+                        # No recovery owns this send. Leave its attachments for completion too:
                         # the caller's normal completion send replays the whole response (text and
                         # its MEDIA: tags), so uploading here would duplicate every file.
                         return False
         # Failed turns deliver their (normalized failure) text but must not upload attachments as if
         # they succeeded — mirrors the ``not agent_result.get("failed")`` completed-turn guard.
-        if not deliver_media:
-            return True
-        await self._deliver_media_from_response(
-            response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
-            thread_metadata=metadata,
-        )
-        return True
+        if deliver_media:
+            await self._deliver_media_from_response(
+                response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
+                thread_metadata=metadata,
+            )
+        return None if pending else True
 
     async def _send_queued_final_text(
         self, adapter, source: SessionSource, text_content: str, metadata: Optional[Dict[str, Any]],

@@ -1920,6 +1920,9 @@ class GatewayTurnMixin:
         Returns the text for the adapter to send, or ``None`` when already delivered."""
         if diagnostic_wake_muted(event):
             return None
+        if agent_result.get("queued_redelivery_pending"):
+            # The queued lane handled media and the ledger owns the remaining text.
+            return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
@@ -3756,7 +3759,9 @@ class GatewayTurnMixin:
                 # (follow-up text refused, stale goal continuation) otherwise re-sends the text the
                 # fallback just delivered — the #81052 duplicate. A REFUSED send reports False, and
                 # the completion send stays the fallback so the user is not left with nothing.
-                if _text_delivered and isinstance(result, dict):
+                if _text_delivered is None and isinstance(result, dict):
+                    result["queued_redelivery_pending"] = True
+                elif _text_delivered and isinstance(result, dict):
                     result["already_sent"] = True
                     # The queued lane already uploaded this response's MEDIA: attachments; without
                     # this the completion path's already_sent rescan uploads every file twice.

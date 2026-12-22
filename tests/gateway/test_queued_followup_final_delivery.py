@@ -182,3 +182,44 @@ async def test_queued_partial_final_resumes_once(monkeypatch, tmp_path, followup
     assert resumed.success
     assert attempts == ["one", "two", "two", "three"]
     assert accepted == ["one", "two", "three"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["recorded", "disabled", "write_failed"])
+async def test_partial_final_fallback_depends_on_durable_handoff(monkeypatch, tmp_path, recovery):
+    """A partial ACK alone cannot suppress normal completion if the ledger write failed."""
+    from gateway import delivery_ledger as ledger
+
+    monkeypatch.setattr(ledger, "_db_path", lambda: tmp_path / "deliveries.db")
+    monkeypatch.setattr(ledger, "_PARTIAL_SENDS", {})
+    monkeypatch.setattr(ledger, "ledger_enabled", lambda: recovery != "disabled")
+    if recovery == "write_failed":
+        def fail_write(*args):
+            raise OSError("test ledger unavailable")
+
+        monkeypatch.setattr(ledger, "mark_failed", fail_write)
+
+    refusal = SendResult(
+        success=False, error="flood_control:120.0", retry_after=120,
+        raw_response={"partial_overflow": True, "delivered_chunks": 1, "total_chunks": 2},
+    )
+
+    class PartialAdapter(_DocCaptureAdapter):
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            return refusal
+
+    doc = tmp_path / "notes.pdf"
+    doc.write_text("fixture", encoding="utf-8")
+    final = f"one two\n\nMEDIA: {doc}"
+    adapter, result = await _run_with_refused_followup(
+        monkeypatch, tmp_path, _agent_returning(final), PartialAdapter,
+    )
+    assert not result.get("already_sent")
+    assert not refusal.partial_redelivery_pending
+    body = await _completion_seam(adapter, result, final)
+    if recovery == "recorded":
+        assert body is None
+        assert adapter.documents == [str(doc)]
+    else:
+        assert body == final
+        assert not adapter.documents

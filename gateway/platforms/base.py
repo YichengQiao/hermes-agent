@@ -1664,6 +1664,8 @@ class SendResult:
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`, so consumers
     # branch without substring-matching ``error``.
     error_kind: Optional[str] = None
+    # The ledger owns a partial final. Completion must not start a new full send.
+    partial_redelivery_pending: bool = False
 
 
 # Longest server ``retry_after`` ``_send_with_retry`` will sleep inline. Longer penalties return the
@@ -4233,6 +4235,8 @@ class BasePlatformAdapter(ABC):
                 remember_partial_send(
                     obligation_id, result, reply_to=reply_to, metadata=metadata, adapter=delivery_adapter)
             await asyncio.to_thread(mark_failed, obligation_id, error)
+            if self._is_partial_delivery(result) and classify_dead_error(error) is None:
+                result.partial_redelivery_pending = True
             if is_reconnect_only(error):
                 redeliver = getattr(
                     self.gateway_runner, "_redeliver_failed_obligations_for_platform", None)
@@ -4338,6 +4342,10 @@ class BasePlatformAdapter(ABC):
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
         if obligation_id is not None:
+            if isinstance(result, SendResult) and self._is_partial_delivery(result):
+                # Scope recovery ownership to this attempt, even if the adapter reuses a refusal.
+                from dataclasses import replace
+                result = replace(result, partial_redelivery_pending=False)
             await self._finalize_delivery_obligation(
                 obligation_id, result, event, delivery_adapter, reply_to=reply_to, metadata=metadata)
         return result, delivery_adapter

@@ -238,7 +238,7 @@ class TestMaybePersistToolResult:
         assert result == content
 
     def test_above_threshold_with_env_persists(self):
-        env = MagicMock()
+        env = MagicMock(_sync_manager=None)
         env.execute.return_value = {"output": "", "returncode": 0}
         content = "x" * 60_000
         result = maybe_persist_tool_result(
@@ -460,6 +460,42 @@ class TestSpillover:
         stubs = [maybe_persist_tool_result(body, "terminal", "repeat", env=env, threshold=0) for body in bodies]
         assert [saved[extract_persisted_path(stub)] for stub in stubs] == bodies
 
+    def test_synced_spill_does_not_reuse_an_older_remote_result(self, monkeypatch):
+        from pathlib import Path
+        from terminal_backends.file_sync import FileSyncManager, SyncEntry
+
+        # The host cache was cleared, but the previous transcript still points at this remote file.
+        remote = {"/cache/page.txt": b"first"}
+        env = MagicMock()
+        env.get_temp_dir.return_value = "/tmp"
+
+        def mapped(path):
+            return f"/cache/{Path(path).name}"
+
+        def files():
+            return [SyncEntry(str(p), mapped(p)) for p in get_spillover_dir().glob("*.txt")]
+
+        def upload(host, path):
+            if offline:
+                raise OSError("upload interrupted")
+            remote[path] = Path(host).read_bytes()
+
+        def write(body, path, env):
+            remote[path] = body.encode()
+            return True
+
+        monkeypatch.setattr("terminal_backends.credential_files.to_agent_visible_cache_path", mapped)
+        monkeypatch.setattr("tools.results._write_to_sandbox", write)
+        env._sync_manager = FileSyncManager(files, upload, lambda paths: None)
+        env.execute.side_effect = lambda cmd, **kw: {"returncode": int(shlex.split(cmd)[-1] not in remote)}
+        offline = True
+        stub = maybe_persist_tool_result("later", "terminal", "page", env=env, threshold=0)
+        assert remote[extract_persisted_path(stub)] == b"later"
+        offline = False
+        env._sync_manager.sync(force=True)
+        assert remote["/cache/page.txt"] == b"first"
+        assert any(path.startswith("/cache/") and body == b"later" for path, body in remote.items())
+
     def test_env_none_persists_to_spillover(self):
         """No active sandbox env (MCP-only / cron session) must persist
         host-side instead of inline-truncating — the guglielmo bundle bug."""
@@ -500,7 +536,7 @@ class TestSpillover:
         """Remote env: host-side write is canonical; when the sandbox can read
         the mounted/synced spillover path, the reference uses it and no
         in-sandbox copy is written."""
-        env = MagicMock()  # not a LocalEnvironment
+        env = MagicMock(_sync_manager=None)  # bind mount
         env.execute.return_value = {"output": "", "returncode": 0}  # probe OK
         content = "z" * 60_000
         result = maybe_persist_tool_result(
@@ -520,7 +556,7 @@ class TestSpillover:
     def test_remote_env_probe_failure_falls_back_to_sandbox_write(self):
         """Persistent containers without the spillover mount still get a
         readable in-sandbox copy."""
-        env = MagicMock()
+        env = MagicMock(_sync_manager=None)
         env.execute.side_effect = [
             {"output": "", "returncode": 1},  # probe: not readable
             {"output": "", "returncode": 0},  # cat > sandbox path

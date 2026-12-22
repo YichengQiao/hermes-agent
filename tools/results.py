@@ -1075,7 +1075,6 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     # and the preview carry the pageable text inside an MCP envelope (#90426).
     page = _pageable_text(content)
     persisted_content = page.content
-    filename = _safe_result_filename(tool_use_id)
     preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
         page.preview_lead + persisted_content, max_chars=config.preview_size)
 
@@ -1091,8 +1090,12 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     if env is None and _docker_session_isolation_enabled():
         return _inline_truncated(preview, tool_name, content)
     # Always persist host-side first: cache/spillover is the single canonical home.
-    host_path = _write_to_spillover(persisted_content, filename)
     host_side = _is_host_side_env(env)
+    # A synced cache can still hold a readable result after the host copy is gone.
+    # Give the upload its own name so neither a failed sync nor a retry aliases it.
+    synced = not host_side and getattr(env, "_sync_manager", None) is not None
+    filename = _sandbox_spill_filename(tool_use_id) if synced else _safe_result_filename(tool_use_id)
+    host_path = _write_to_spillover(persisted_content, filename)
     if host_side and host_path is not None:
         return _persisted(host_path)
     if not host_side:

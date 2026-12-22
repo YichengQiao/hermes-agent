@@ -35,6 +35,7 @@ RESUME_GONE = RESUME_REFUSALS | {"profile_mismatch"}
 _KEY_NOT_TAKEN = frozenset({"admission_conflict", "permission_denied"})
 # Pending rows a session's state keeps after the owner stops listing them (a turn's frames are read later).
 _REMEMBERED_ROWS = 256
+_RECENT_SETTLEMENTS = 64
 
 
 class CallStopped(GatewayClientError):
@@ -127,6 +128,9 @@ class SessionState:
         # Called (loop thread) with each ``request.cancel`` payload: the agent thread may be parked in a
         # modal answering that very request (another viewer settled it), so it cannot read the queue.
         self.request_listeners: list = []
+        # Only the connection loop writes this snapshot. The agent may still be waiting
+        # in a local panel, or have the corresponding request queued behind another one.
+        self.settled_approvals: tuple = ()
         # The next-prompt suggestion's track (``hermes_cli.prompt_suggestion``), advanced here on the loop
         # thread so it sees every turn frame whichever consumer reads it; listeners repaint the composer.
         self.prompt_suggestion = prompt_suggestion.EMPTY_PROMPT_SUGGESTION
@@ -222,6 +226,9 @@ class SessionState:
             nested = payload.get("usage")
             flat = isinstance(payload.get("api_calls"), int) or not isinstance(nested, dict)
             self.apply_usage(payload if flat else nested)
+        elif kind == "approval.settled" and isinstance(payload, dict) and payload.get("prompt_id"):
+            key = (payload.get("execution_generation"), payload["prompt_id"])
+            self.settled_approvals = (*self.settled_approvals, key)[-_RECENT_SETTLEMENTS:]
         elif kind == "request.cancel" and isinstance(payload, dict):
             for listener in list(self.request_listeners):
                 listener(payload)

@@ -1375,23 +1375,35 @@ class GatewayAgent:
     def _on_approval(self, payload, stream_callback, starts):
         from approval.prompt import callback_accepts
         from tools.terminal_tool import _get_approval_callback
+        state = self._state()
+        key = (payload.get("execution_generation", self._generation), payload.get("prompt_id"))
+
+        def settled():
+            return key in state.settled_approvals
+
+        if settled():
+            return
         callback = _get_approval_callback()
         choices = list(payload.get("choices") or [])
         choice = "deny"
         if callback is not None:
+            optional = {}
+            if payload.get("why") and callback_accepts(callback, "why"):
+                optional["why"] = payload["why"]
+            if callback_accepts(callback, "approval_settled"):
+                optional["approval_settled"] = settled
             try:
                 choice = callback(payload.get("command") or "", payload.get("description") or "",
                                   allow_permanent="always" in choices, allow_session="session" in choices,
-                                  smart_denied=False,
-                                  **({"why": payload["why"]}
-                                     if payload.get("why") and callback_accepts(callback, "why") else {}))
+                                  smart_denied=False, **optional)
             except TypeError:
                 choice = callback(payload.get("command") or "", payload.get("description") or "")
+        if settled():
+            return
         if choice not in choices:
             choice = "deny"
-        self.connection.call("approval.respond", session_id=self.session_id,
-                             execution_generation=payload.get("execution_generation", self._generation),
-                             prompt_id=payload.get("prompt_id"), choice=choice)
+        self.connection.call("approval.respond", session_id=state.session_id,
+                             execution_generation=key[0], prompt_id=key[1], choice=choice)
 
     def _on_clarify(self, payload, stream_callback, starts):
         answer = ""

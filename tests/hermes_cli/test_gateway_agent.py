@@ -156,6 +156,137 @@ def test_approval_request_calls_cli_approval_callback_then_responds(make_agent):
     assert respond == {"session_id": SID, "execution_generation": 7, "prompt_id": "p1", "choice": "once"}
 
 
+def _approval_cli(monkeypatch, timeout=30):
+    from unittest.mock import MagicMock
+
+    import cli
+    from tests.hermes_cli.test_cli_approval_ui import _make_cli_stub
+
+    monkeypatch.setattr(cli, "CLI_CONFIG", {"approvals": {"timeout": timeout}})
+    panel = _make_cli_stub()
+    panel._paint_now = MagicMock()
+    panel._persist_prompt_summary = MagicMock()
+    panel._ring_bell = lambda **kw: None
+    return panel
+
+
+def _approval_payload():
+    return {"prompt_id": "second", "execution_generation": 7, "command": "second command",
+            "description": "confirmation required", "choices": ["once", "deny"]}
+
+
+def test_gateway_settlement_releases_only_the_waiting_approval(make_agent, monkeypatch):
+    from tools.terminal_tool import set_approval_callback
+
+    panel = _approval_cli(monkeypatch)
+    visible = threading.Event()
+    panel._paint_now.side_effect = visible.set
+    payload = _approval_payload()
+    agent, client = make_agent([frame("approval.request", payload)])
+    result = {}
+
+    def run():
+        set_approval_callback(panel._approval_callback)
+        try:
+            result.update(agent.run_conversation("help"))
+        finally:
+            set_approval_callback(None)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    assert visible.wait(5)
+    queue = panel._approval_state["response_queue"]
+    try:
+        for event in (
+            frame("approval.settled", {"prompt_id": "second", "execution_generation": 7}, admission=None),
+            frame("message.complete", {"text": "finished", "outcome": "completed"}),
+        ):
+            agent.connection.loop.call_soon_threadsafe(client.events.put_nowait, event)
+        worker.join(3)
+        assert not worker.is_alive()
+        assert result["final_response"] == "finished"
+        assert panel._approval_state is None
+        panel._persist_prompt_summary.assert_not_called()
+        assert "approval.respond" not in dict(client.calls)
+    finally:
+        queue.put("deny")
+        worker.join(3)
+
+
+def test_remote_settlement_while_queued_leaves_visible_approval_alone(make_agent, monkeypatch):
+    import queue
+    from tools.terminal_tool import set_approval_callback
+
+    panel = _approval_cli(monkeypatch, timeout=0)
+    first = {"command": "first", "response_queue": queue.Queue()}
+    panel._approval_state = first
+    waiting = threading.Event()
+    agent, client = make_agent([])
+
+    def ask(*args, **kwargs):
+        waiting.set()
+        return panel._approval_callback(*args, **kwargs)
+
+    def run():
+        set_approval_callback(ask)
+        try:
+            agent._on_approval(_approval_payload(), None, None)
+        finally:
+            set_approval_callback(None)
+
+    with panel._approval_lock:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        assert waiting.wait(3)
+        agent._state().apply_event("approval.settled", {"prompt_id": "second", "execution_generation": 7})
+        assert panel._approval_state is first and first["response_queue"].empty()
+        panel._approval_state = None
+    worker.join(3)
+    assert not worker.is_alive()
+    panel._paint_now.assert_not_called()
+    assert "approval.respond" not in dict(client.calls)
+
+
+def test_early_settlement_scoped_to_session_generation_and_prompt(make_agent, monkeypatch):
+    from tools.terminal_tool import set_approval_callback
+
+    agent, client = make_agent([])
+    payload = _approval_payload()
+    state = agent._state()
+    agent.connection.state("another").apply_event("approval.settled", payload)
+    state.apply_event("approval.settled", {**payload, "execution_generation": 6})
+    state.apply_event("approval.settled", {**payload, "prompt_id": "other"})
+    asked = []
+
+    def legacy(command, description):
+        asked.append(command)
+        return "deny"
+
+    set_approval_callback(legacy)
+    try:
+        agent._on_approval(payload, None, None)
+        state.apply_event("approval.settled", payload)
+        agent._on_approval(payload, None, None)
+    finally:
+        set_approval_callback(None)
+    assert asked == ["second command"]
+    assert [params["choice"] for method, params in client.calls if method == "approval.respond"] == ["deny"]
+
+
+def test_unsettled_gateway_approval_still_times_out_to_deny(make_agent, monkeypatch):
+    from tools.terminal_tool import set_approval_callback
+
+    panel = _approval_cli(monkeypatch, timeout=0)
+    agent, client = make_agent([])
+    set_approval_callback(panel._approval_callback)
+    try:
+        agent._on_approval(_approval_payload(), None, None)
+    finally:
+        set_approval_callback(None)
+    assert dict(client.calls)["approval.respond"]["choice"] == "deny"
+    panel._persist_prompt_summary.assert_called_once()
+
+
 def test_connection_card_events_reach_the_cli_card(make_agent):
     """The gateway runs manage_connections; its card events must reach the CLI's card callbacks."""
     opened, updates = [], []

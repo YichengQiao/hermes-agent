@@ -436,9 +436,10 @@ class CLIModalMixin:
             _ask()
         return result[0]
 
-    def _poll_modal_queue(self, response_queue, deadline_attr, *, refresh=1.0, paint=None):
+    def _poll_modal_queue(self, response_queue, deadline_attr, *, refresh=1.0, paint=None, withdrawn=None):
         """Block until a value lands on ``response_queue`` or ``self.<deadline_attr>`` passes
-        (``None`` deadline = unlimited). Returns the value or ``_TIMED_OUT``.
+        (``None`` deadline = unlimited). Returns the value, ``_TIMED_OUT``, or ``None``
+        if the owner withdrew the prompt while we waited.
 
         Repaints every ``refresh`` seconds (``0`` = on every idle tick) so countdown hints stay
         live; ``paint`` defaults to ``_paint_now`` — modal prompts must bypass the ``_invalidate``
@@ -450,6 +451,8 @@ class CLIModalMixin:
             try:
                 return response_queue.get(timeout=1)
             except queue.Empty:
+                if withdrawn is not None and withdrawn():
+                    return None
                 deadline = getattr(self, deadline_attr)
                 if deadline is not None and deadline - _time.monotonic() <= 0:
                     return _TIMED_OUT
@@ -1215,7 +1218,7 @@ class CLIModalMixin:
     def _approval_callback(self, command: str, description: str,
                            *, allow_permanent: bool = True,
                            allow_session: bool = True,
-                           smart_denied: bool = False, why: str | None = None) -> str:
+                           smart_denied: bool = False, why: str | None = None, approval_settled=None) -> str:
         """Dangerous-command approval through the prompt_toolkit UI (agent thread).
 
         ``why`` (which policy asked, what saved choices already cover) is shown under the
@@ -1228,6 +1231,9 @@ class CLIModalMixin:
         from cli import CLI_CONFIG, _DIM, _RST, _cprint
 
         with self._approval_lock:
+            # Another prompt may have owned this panel while a second viewer answered ours.
+            if approval_settled is not None and approval_settled():
+                return "deny"
             timeout = int(CLI_CONFIG.get("approvals", {}).get("timeout", 300))
             response_queue = queue.Queue()
             self._approval_state = {
@@ -1248,10 +1254,12 @@ class CLIModalMixin:
                 _rt_ctrl.notify(t("cli.voice.realtime.approval_spoken"))
             self._paint_now()
 
-            result = self._poll_modal_queue(response_queue, "_approval_deadline")
+            result = self._poll_modal_queue(response_queue, "_approval_deadline", withdrawn=approval_settled)
             self._approval_state = None
             self._approval_deadline = 0
             self._paint_now()
+            if approval_settled is not None and approval_settled():
+                return "deny"  # No local decision to persist. The agent suppresses the reply.
             if result is _TIMED_OUT:
                 _cprint(f"\n{_DIM}  {t('cli.approval.timeout_denying')}{_RST}")
                 self._persist_prompt_summary(

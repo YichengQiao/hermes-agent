@@ -80,18 +80,22 @@ def _pin_environment() -> None:
     socket.socket.connect = refuse  # type: ignore[method-assign]
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
-    # Third-party packages pick a native backend at import time from ``sys.platform``
-    # (psutil loads ``_pslinux`` and its POSIX-only imports); load them for the real host first.
-    import psutil
-    sys.platform = "linux"  # skills index ``platforms:`` gate
-
     import hermes_time
     hermes_time.now = lambda: FIXED_NOW  # type: ignore[assignment]
     # Every registered tool counts as available, as on a fully configured install: check_fns
     # read credentials, binaries and the tool store, which vary by host and would hide schemas.
     import tools.registry as registry_module
     registry_module._check_fn_cached = lambda _fn: True  # type: ignore[assignment]
-    from agent import skill_utils
+    # Only the skills index and host hints should see Linux. Changing sys.platform process-wide
+    # also switches native imports (e.g. fcntl on Windows and sysconfig's build data on macOS).
+    from types import ModuleType
+    from unittest.mock import patch
+    from agent import prompt_builder, skill_utils
+    render_sys = ModuleType("sys")
+    vars(render_sys).update(vars(sys), platform="linux")
+    for module in (prompt_builder, skill_utils):
+        patch.object(module, "sys", render_sys).start()
+    patch.object(prompt_builder, "is_wsl", lambda: False).start()
     skill_utils._ENV_DETECT_CACHE.update({"docker": False, "s6": False})
     # The toolchain probe line reports the host's python/node/pip; it is environment, not code.
     from agent import environment_probe as env_probe

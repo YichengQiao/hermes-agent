@@ -36,6 +36,7 @@ def _tree_differences(left: Path, right: Path) -> list[str]:
     return out
 
 
+@pytest.mark.platforms("linux", "macos", "windows")
 def test_committed_prompt_surface_is_current(tmp_path):
     rendered = tmp_path / "prompt_surface"
     assert prompt_surface.render(rendered) == 0
@@ -62,8 +63,7 @@ def test_render_ignores_workspaces_above_the_throwaway_home(tmp_path, monkeypatc
     assert _tree_differences(prompt_surface.SNAPSHOT, rendered) == []
 
 
-# Not "posix" yet: the macOS lane would run it, and the render dies at the sys.platform pin there.
-@pytest.mark.platforms("linux")
+@pytest.mark.platforms("posix")
 def test_render_is_unchanged_under_a_symlinked_temp_dir(tmp_path, monkeypatch):
     """macOS temp dirs sit behind a symlink (/tmp, /var/folders); the unresolved path must not reach the snapshot."""
     (tmp_path / "real").mkdir()

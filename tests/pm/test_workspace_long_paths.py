@@ -14,6 +14,34 @@ from pm import filesystem, workspace
 pytestmark = pytest.mark.platforms("windows", "posix")
 
 
+@pytest.mark.parametrize("kind", ["manifest", "metadata", "copied"])
+def test_plugin_member_writes_deep_pyproject_and_returns_an_ordinary_path(tmp_path, kind):
+    import tomllib
+
+    plugin = tmp_path / "demo"
+    plugin.mkdir()
+    if kind == "manifest":
+        (plugin / "plugin.yaml").write_text('name: demo\npip_dependencies: ["httpx>=0.27"]\n', encoding="utf-8")
+    else:
+        project = '[project]\nname = "demo"\nversion = "1.0"\ndependencies = ["httpx>=0.27"]\n'
+        if kind == "copied":  # A local source forces a tree copy followed by a virtual project rename.
+            project += '[tool.uv.sources]\nhttpx = {path = "vendor/httpx"}\n'
+        (plugin / "pyproject.toml").write_text(project, encoding="utf-8")
+
+    generation = tmp_path / "generation"
+    root = generation / ("a" * 100) / ("b" * 100) / "workspace"
+    try:
+        member = workspace._workspace_member(plugin, root, identity=plugin)
+        assert member.relative_to(root).parts[0] == ("plugin-deps" if kind == "manifest" else "plugin-sources")
+        metadata = member / "pyproject.toml"
+        assert len(str(metadata)) > 260
+        saved = tomllib.loads(filesystem.long_root(metadata).read_text(encoding="utf-8"))
+        assert saved["project"]["name"] == f"hermes-plugin-{member.name}"
+        assert saved["project"]["dependencies"] == ["httpx>=0.27"]
+    finally:
+        shutil.rmtree(filesystem.long_root(generation), ignore_errors=True)
+
+
 def test_core_snapshot_copies_deep_package_through_long_roots(tmp_path, monkeypatch):
     source = tmp_path / "core"
     destination = tmp_path / "installs" / "workspace"

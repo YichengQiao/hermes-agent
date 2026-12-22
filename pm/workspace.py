@@ -898,7 +898,8 @@ def _workspace_member(plugin_dir: Path, root: Path, *, identity: Path, extras: I
 
     A metadata-only member is keyed by its content (``_shared_member_inputs``), so every home
     carrying the same plugin returns the same member; one bound to its tree is a copy of that
-    tree keyed by its installed path.
+    tree keyed by its installed path. Use long roots for file operations only:
+    the caller records each returned path relative to the ordinary workspace root.
     """
     import json
     import tomllib
@@ -915,13 +916,15 @@ def _workspace_member(plugin_dir: Path, root: Path, *, identity: Path, extras: I
         _default_member_version(document)
         import tomli_w
 
-        member.mkdir(parents=True, exist_ok=True)  # another home's copy wrote these same bytes
-        (member / "pyproject.toml").write_text(tomli_w.dumps(document), encoding="utf-8")
+        destination = long_root(member)
+        destination.mkdir(parents=True, exist_ok=True)  # another home's copy wrote these same bytes
+        (destination / "pyproject.toml").write_text(tomli_w.dumps(document), encoding="utf-8")
         return member
     if pyproject is not None:
         key = _member_key(identity)
         member = root / "plugin-sources" / key
-        shutil.copytree(long_root(plugin_dir), long_root(member), symlinks=True,
+        destination = long_root(member)
+        shutil.copytree(long_root(plugin_dir), destination, symlinks=True,
                         ignore=_member_ignored)
         document = tomllib.loads(pyproject.read_text(encoding="utf-8-sig"))
         # uv identifies a workspace member by [project].name, so the same virtual
@@ -941,13 +944,14 @@ def _workspace_member(plugin_dir: Path, root: Path, *, identity: Path, extras: I
         if virtual or changed:
             import tomli_w
 
-            (member / "pyproject.toml").write_text(tomli_w.dumps(document), encoding="utf-8")
+            (destination / "pyproject.toml").write_text(tomli_w.dumps(document), encoding="utf-8")
         return member
     specs = declaration.install_requirements
     key = _shared_member_key(identity, _requirements_inputs(declaration))
     member = root / "plugin-deps" / key
-    member.mkdir(parents=True, exist_ok=True)  # another home's copy writes these same bytes
-    (member / "pyproject.toml").write_text(
+    destination = long_root(member)
+    destination.mkdir(parents=True, exist_ok=True)  # another home's copy writes these same bytes
+    (destination / "pyproject.toml").write_text(
         f'[project]\nname = "hermes-plugin-{key}"\nversion = "0.0.0"\n'
         'requires-python = ">=3.11"\n'
         f'dependencies = {json.dumps(specs)}\n[tool.uv]\npackage = false\n',

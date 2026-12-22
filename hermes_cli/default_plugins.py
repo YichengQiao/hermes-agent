@@ -292,10 +292,14 @@ def _invoke_install(install: Callable, name: str, *, discard: Optional[Path],
 
 
 def fetch_policy(home: Path) -> str:
-    """``"allowed"``, ``"denied"`` (``security.allow_lazy_installs`` off, or the env opt-out) or
+    """``"allowed"``, ``"denied"`` (package-managed home, lazy installs off, or the env opt-out) or
     ``"unreadable"`` for *home* (managed overlay applied). Nothing is fetched unless allowed, but an
     unreadable config keeps the home owed, so a repaired file is picked up. Read without binding the
     profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up."""
+    from hermes_constants import get_managed_system
+    # One boot pass can visit several profiles. Check the destination before any catalog work.
+    if get_managed_system(home) is not None:
+        return "denied"
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"
     from gateway.config_loader import read_yaml_layers

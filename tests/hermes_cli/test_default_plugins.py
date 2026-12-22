@@ -241,6 +241,34 @@ def test_a_refused_enable_is_retried_until_the_user_decides(tmp_path, monkeypatc
     assert calls.count("removed") == 1, "a removed leftover came back"
 
 
+@pytest.mark.parametrize("managed", ["marker", "environment"])
+def test_managed_home_skips_default_plugins_before_boot_or_install(tmp_path, monkeypatch, installs, managed):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_MANAGED", raising=False)
+    if managed == "marker":
+        (home / ".managed").write_text("home-manager", encoding="utf-8")
+    else:
+        monkeypatch.setenv("HERMES_MANAGED", "true")
+    config = home / "config.yaml"
+    original = b"plugins:\n  enabled: [declarative]\n"
+    config.write_bytes(original)
+    monkeypatch.setattr("pm.plugins_state.dependency_homes", lambda: [home])
+    monkeypatch.setattr(default_plugins, "spawn_install", lambda: pytest.fail("spawned installer"))
+
+    default_plugins.install_defaults(home, entries=[_entry("accent-picker")])
+    assert installs == []
+    assert config.read_bytes() == original
+    assert not (home / "plugins").exists()
+    assert default_plugins.step_install_default_plugins()["skipped"] == "lazy-installs-disabled"
+    if managed == "marker":
+        sibling = tmp_path / "unmanaged"
+        sibling.mkdir()
+        default_plugins.install_defaults(sibling, entries=[_entry("accent-picker")])
+        assert installs == [(sibling, "accent-picker")]
+
+
 def test_a_home_that_turned_lazy_installs_off_fetches_nothing(tmp_path, installs):
     home = tmp_path / "home"
     home.mkdir()

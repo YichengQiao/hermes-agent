@@ -280,6 +280,10 @@ def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = Fals
     handled (extended here), so a re-pass neither reports nor installs one again. *gateway_start*: a gateway
     start retries inside the backoff after one failure (an update run offline), then waits it out like any
     start and says why once (:func:`_gateway_backoff`)."""
+    from hermes_constants import get_managed_system
+    # Even computing the pending list can write toolset migrations into config.yaml.
+    if get_managed_system(home) is not None:
+        return []
     from hermes_cli.memory_provider_migration import catalog_source
     out = []
     told: set[str] = set()

@@ -980,9 +980,9 @@ stage_repository() {
             rm -rf "$staged/tree"
             [ "$attempt" = 3 ] || sleep "$((attempt * 5))"
         done
-        if [ "$cloned" = false ]; then
-            # The checkout step is where throttled downloads die: clone the
-            # graph alone, then retry materializing the tree separately.
+        # Stable and pinned installs already tried --no-checkout on every attempt.
+        if [ "$cloned" = false ] && [ -z "$no_checkout" ]; then
+            # A direct clone can fail while downloading files. Retry the graph alone.
             log_warn "direct clone failed; trying deferred checkout"
             if run_logged "Cloning history" git clone ${progress[@]+"${progress[@]}"} \
                 --filter=blob:none --no-checkout --branch "$BRANCH" "$REPO_URL" "$staged/tree"; then

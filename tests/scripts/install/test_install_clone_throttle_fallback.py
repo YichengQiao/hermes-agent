@@ -56,6 +56,48 @@ stage_repository
 POWERSHELL = next((c for c in ("pwsh", "powershell") if shutil.which(c)), None)
 
 
+@pytest.mark.parametrize("installer", [
+    "sh",
+    pytest.param("ps1", marks=pytest.mark.skipif(POWERSHELL is None, reason="needs PowerShell")),
+])
+@pytest.mark.parametrize("target", ["stable", "commit", "main"])
+def test_deferred_clone_only_retries_a_checkout_that_was_attempted(tmp_path, installer, target):
+    """The fallback must change the clone flags. Keep Git's error when retries run out."""
+    trace = tmp_path / "git.trace"
+    install = tmp_path / "install"
+    env = dict(os.environ, HOME=tmp_path.as_posix(), HERMES_HOME=(tmp_path / "home").as_posix(),
+               HERMES_INSTALL_DIR=install.as_posix(), HERMES_REPO_URL=(tmp_path / "missing.git").as_uri(),
+               HERMES_INSTALL_CHANNEL="stable" if target == "stable" else "main", GIT_TRACE=trace.as_posix())
+    pin = "a" * 40 if target == "commit" else ""
+    if installer == "sh":
+        script = f"""source {shlex.quote((ROOT / 'scripts/install.sh').as_posix())} --manifest
+sleep() {{ :; }}
+latest_stable_release() {{ echo v1.2.3; }}
+INSTALL_COMMIT={pin}
+stage_repository
+"""
+        command = ["bash", "-c", script]
+    else:
+        script = f""". '{(ROOT / 'scripts/install.ps1').as_posix()}' -InstallDir $env:HERMES_INSTALL_DIR -Commit '{pin}'
+function Ensure-Git {{ $true }}
+function Start-Sleep {{ }}
+function Get-LatestStableRelease {{ 'v1.2.3' }}
+try {{ Stage-Repository }} catch {{ Write-Host $_; exit 1 }}
+"""
+        command = [POWERSHELL, "-NoProfile", "-Command", script]
+    result = subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=30, check=False)
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "git clone failed; no checkout published: fatal:" in output, output
+    calls = [line for line in trace.read_text(encoding="utf-8", errors="replace").splitlines()
+             if "built-in: git clone " in line]
+    expected = [False, False, False, True] if target == "main" else [True, True, True]
+    assert ["--no-checkout" in line.split() for line in calls] == expected
+    assert not install.exists()
+    assert not list(tmp_path.glob(".hermes-clone-*"))
+
+
 def _run_repository_stage(installer: str, tmp_path: Path, install: Path, origin_url: str) -> subprocess.CompletedProcess:
     env = dict(os.environ, HOME=tmp_path.as_posix(), HERMES_HOME=(tmp_path / "home").as_posix(),
                HERMES_INSTALL_DIR=install.as_posix(), HERMES_REPO_URL=origin_url)

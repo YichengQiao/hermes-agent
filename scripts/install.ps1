@@ -1320,9 +1320,9 @@ function Stage-Repository {
                 Remove-Item -LiteralPath $tree -Recurse -Force -ErrorAction SilentlyContinue
                 if ($attempt -lt 3) { Start-Sleep -Seconds ($attempt * 5) }
             }
-            if (-not $cloned) {
-                # The checkout step is where throttled downloads die: clone the
-                # graph alone, then retry materializing the tree separately.
+            # Stable and pinned installs already tried --no-checkout on every attempt.
+            if (-not $cloned -and $checkout.Count -eq 0) {
+                # A direct clone can fail while downloading files. Retry the graph alone.
                 Write-Warn "direct clone failed; trying deferred checkout"
                 Invoke-Logged "Cloning history" { git clone @progress @longPaths --filter=blob:none --no-checkout --branch $Branch $RepoUrl $tree }
                 if (-not $LASTEXITCODE) { $cloned = $true; $deferred = $true }

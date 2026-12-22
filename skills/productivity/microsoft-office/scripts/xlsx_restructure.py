@@ -40,6 +40,8 @@ from openpyxl.formatting.formatting import ConditionalFormattingList
 from openpyxl.utils import (column_index_from_string, get_column_letter,
                             range_boundaries)
 
+from office_output import atomic_output
+
 # A1-style reference, optionally sheet-qualified, optionally a range.
 # Guards: not preceded by a word char/$/. (avoids ABC123 identifiers) and
 # not followed by a word char or "(" (avoids function names like LOG10().
@@ -383,7 +385,8 @@ def main(argv=None):
         shift_dimensions(ws.column_dimensions, idx, n, delete, is_row=False)
 
     out = args.out or args.file
-    wb.save(out)
+    with atomic_output(out) as staged:
+        wb.save(staged)
     report["output"] = out
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

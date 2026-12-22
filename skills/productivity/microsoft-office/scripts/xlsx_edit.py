@@ -53,6 +53,8 @@ from openpyxl.utils import get_column_letter, range_boundaries
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from office_output import atomic_output
+
 
 def infer(text):
     if text.startswith("="):
@@ -249,7 +251,8 @@ def main(argv=None):
         changes.append("fullCalcOnLoad")
 
     out = args.out or args.file
-    wb.save(out)
+    with atomic_output(out) as staged:
+        wb.save(staged)
     print(json.dumps({"ok": True, "output": out, "sheet": ws.title,
                       "changes": changes}, ensure_ascii=False))
     return 0

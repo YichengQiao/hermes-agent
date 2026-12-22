@@ -51,6 +51,8 @@ from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
 
+from office_output import atomic_output
+
 R_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 
 
@@ -426,7 +428,8 @@ def main(argv=None):
         report["slide_moved"] = args.move_slide
 
     out = args.output or args.pptx
-    prs.save(out)
+    with atomic_output(out) as staged:
+        prs.save(staged)
     report["output"] = out
     print(json.dumps(report))
     return 0

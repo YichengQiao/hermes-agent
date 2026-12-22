@@ -33,6 +33,7 @@ import sys
 from docx import Document
 
 from docx_common import iter_part_roots
+from office_output import atomic_output
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -135,7 +136,8 @@ def main() -> int:
                           "error": f"no revision with id {rev_id}"}))
         return 1
     out = args.output or args.path
-    doc.save(out)
+    with atomic_output(out) as staged:
+        doc.save(staged)
     print(json.dumps({"ok": True, "output": out, "resolved": n,
                       "action": "accept" if accept else "reject"},
                      ensure_ascii=False))

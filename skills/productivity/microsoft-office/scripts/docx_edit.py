@@ -35,6 +35,7 @@ import sys
 from docx import Document
 
 from docx_common import iter_all_paragraphs, replace_in_paragraph
+from office_output import atomic_output
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -240,7 +241,8 @@ def main() -> int:
         result = cmd_style(doc, args)
 
     out = args.output or args.path
-    doc.save(out)
+    with atomic_output(out) as staged:
+        doc.save(staged)
     result.update({"ok": True, "output": out})
     print(json.dumps(result, ensure_ascii=False))
     return 0

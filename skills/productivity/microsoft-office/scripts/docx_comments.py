@@ -31,6 +31,7 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from lxml import etree
 
 from docx_common import iter_part_roots
+from office_output import atomic_output
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 COMMENTS_CT = ("application/vnd.openxmlformats-officedocument"
@@ -279,7 +280,8 @@ def main() -> int:
         result = {"ok": True, "deleted_id": args.id}
 
     out = args.output or args.path
-    doc.save(out)
+    with atomic_output(out) as staged:
+        doc.save(staged)
     result["output"] = out
     print(json.dumps(result, ensure_ascii=False))
     return 0

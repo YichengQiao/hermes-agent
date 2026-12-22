@@ -32,6 +32,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from office_output import atomic_output
+
 
 def count_cached(path):
     """Number of formula cells with a cached value present."""
@@ -94,7 +96,8 @@ def main(argv=None):
             return 1
         formulas, cached = count_cached(produced)
         dest = Path(args.out).resolve() if args.out else src
-        shutil.copyfile(produced, dest)
+        with atomic_output(dest) as staged:
+            shutil.copyfile(produced, staged)
 
     print(json.dumps({
         "ok": True, "recalculated": True, "output": str(dest),

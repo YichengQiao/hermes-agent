@@ -256,25 +256,46 @@ def _ac_set_queue(session: dict, entries: list) -> None:
         session.pop("queued_prompts", None)
 
 
-def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
-    """Interrupt a busy turn on a worker thread, never under ``history_lock`` (some providers can't apply ``interrupt()``
-    until a blocking call returns; inline it stalled ``session.resume``). At most one interrupt worker per session so
-    repeated steering can't leak threads."""
+def _busy_turn_owner(session: dict) -> object:
+    """Under history_lock: queued turns own a claim even before they have an inflight row."""
+    return session.get("_notif_turn_claim", session.get("inflight_turn"))
+
+
+def _interrupt_busy_session(sid: str, session: dict, agent: Any, owner: object) -> None:
+    """One worker per session. A slow provider must never hold up history_lock or session.resume."""
     use_agent = agent is not None and hasattr(agent, "interrupt")
     if not use_agent and not _session_uses_compute_host(session):
         return
+
+    def current(turn, recipient) -> bool:
+        return bool(session.get("running")) and _busy_turn_owner(session) is turn and session.get("agent") is recipient
+
     with session["history_lock"]:
-        if session.get("_busy_interrupt_pending"):
+        if not current(owner, agent):
+            return  # the turn ended while redirecting or queueing the follow-up
+        pending = session.get("_busy_interrupt_pending")
+        if pending is not None and pending[0] is owner and pending[1] is agent:
             return
-        session["_busy_interrupt_pending"] = True
+        session["_busy_interrupt_pending"] = (owner, agent, use_agent)
+        if pending is not None:
+            return  # let the existing worker service the newer turn's own request
 
     def interrupt() -> None:
-        try:
-            with contextlib.suppress(Exception):
-                agent.interrupt() if use_agent else _get_compute_host_supervisor().interrupt(sid)
-        finally:
+        while True:
             with session["history_lock"]:
-                session["_busy_interrupt_pending"] = False
+                request = session["_busy_interrupt_pending"]
+            turn, recipient, local = request
+            with contextlib.suppress(Exception):
+                stop = recipient.interrupt if local else _get_compute_host_supervisor().interrupt
+                # The queued successor may already be using the same agent or host sid (#173616).
+                with session["history_lock"]:
+                    live = current(turn, recipient)
+                if live:
+                    stop() if local else stop(sid)
+            with session["history_lock"]:
+                if session["_busy_interrupt_pending"] is request:
+                    session.pop("_busy_interrupt_pending")
+                    return
     threading.Thread(target=interrupt, daemon=True, name=f"busy-interrupt-{sid}").start()
 
 
@@ -539,7 +560,9 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # so queue it as the next turn instead of silently dropping its reply target.
     if mode in ("steer", "interrupt") and (display_metadata or {}).get(REPLY_METADATA_KEY):
         mode = "queue"
-    agent = session.get("agent")
+    with session["history_lock"]:
+        owner = _busy_turn_owner(session)
+        agent = session.get("agent")
     # Compression in flight demotes steer/interrupt to queue: a correction delivered
     # mid-compression aborts the compression instead of waiting for it (#61042). The
     # follow-up drains when compression finishes — the Discord-gateway contract.
@@ -548,6 +571,8 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     with session["history_lock"]:
         if not session.get("running"):
             return None  # turn ended since prompt.submit's busy check; caller retries on the idle session
+        if _busy_turn_owner(session) is not owner or session.get("agent") is not agent:
+            mode = "queue"
         # Typed while the turn ran, in any busy mode: the running turn no longer counts as unattended.
         session["_turn_user_input"] = True
         # Claim images AND staged audio/video together so a later paste isn't consumed when the turn yields
@@ -597,7 +622,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # rejected/raised). A hard interrupt here kills the live turn AND ``AIAgent.interrupt()`` drops the
     # pending steer buffer — silently destroying the earlier messages of the burst. See #86134.
     if mode == "interrupt" and not image_paths:
-        _interrupt_busy_session(sid, session, agent)
+        _interrupt_busy_session(sid, session, agent, owner)
     return _ok(rid, {"status": "queued"})
 
 

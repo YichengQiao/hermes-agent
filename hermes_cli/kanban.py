@@ -1332,6 +1332,8 @@ def _cmd_specify(args: argparse.Namespace) -> int:
 
 
 def _decompose_ok_line(o) -> str:
+    if o.replayed:
+        return f"{o.task_id} already decomposed ({', '.join(o.child_ids)})"
     if o.fanout and o.child_ids:
         return (f"Decomposed {o.task_id} → {len(o.child_ids)} "
                 f"children ({', '.join(o.child_ids)}); root promoted to todo")

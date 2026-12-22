@@ -235,6 +235,87 @@ def test_load_routing_falls_back_to_defaults_when_config_unreadable(kanban_home,
     assert routing.default_assignee == "default" and routing.auto_promote is True
 
 
+def _commit_graph(tid):
+    with kbc.connect_closing() as conn:
+        ids = decomp.decompose_triage_task(
+            conn, tid, root_assignee="default", author="winner",
+            children=[{"title": "first"}, {"title": "second", "parents": [0]}],
+        )
+    assert ids and len(ids) == 2
+    return ids
+
+
+def test_duplicate_decompose_reports_the_committed_ids_without_an_aux_call(kanban_home, capsys):
+    from argparse import Namespace
+    from hermes_cli import kanban
+
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="root", triage=True)
+    ids = _commit_graph(tid)
+    args = Namespace(task_id=tid, json=True, author="retry")
+    with patch.object(decomp, "_call_aux", side_effect=AssertionError("duplicate model call")):
+        assert kanban._cmd_decompose(args) == 0
+        result = jsonlib.loads(capsys.readouterr().out)
+        assert result["ok"] and result["fanout"] and result["child_ids"] == ids
+        args.json = False
+        assert kanban._cmd_decompose(args) == 0
+        line = capsys.readouterr().out
+        assert "already decomposed" in line.lower() and all(cid in line for cid in ids)
+
+
+@pytest.mark.parametrize(("fanout", "retriage"), [(True, False), (False, False), (False, True)])
+def test_another_connection_commits_while_the_model_is_running(kanban_home, fanout, retriage):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="root", triage=True)
+    winner = []
+
+    def competing_call(*args, **kwargs):
+        winner.extend(_commit_graph(tid))
+        if retriage:
+            with kbc.connect_closing() as conn, kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET status='triage' WHERE id=?", (tid,))
+        reply = {"fanout": fanout, "title": "loser", "tasks": [{"title": "loser"}]}
+        return jsonlib.dumps(reply), ""
+
+    with patch.object(decomp, "_call_aux", side_effect=competing_call):
+        result = decomp.decompose_task(tid, author="loser")
+    assert result.ok and result.fanout and result.child_ids == winner, result.reason
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).title == "root"
+        assert {task.id for task in kb.list_tasks(conn)} == {tid, *winner}
+        assert [e.kind for e in kb.list_events(conn, tid)].count("decomposed") == 1
+        assert [c.author for c in kb.list_comments(conn, tid)] == ["winner"]
+        if retriage:
+            assert kb.get_task(conn, tid).status == "triage"
+            assert kb.specify_triage_task(conn, tid, title="manual")
+
+
+@pytest.mark.parametrize("payload", [{}, {"child_ids": []}, {"child_ids": ["t_a", None]}])
+def test_incomplete_decomposition_event_does_not_authorize_a_retry(kanban_home, payload):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="root", triage=True)
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "decomposed", payload)
+    with patch.object(decomp, "_call_aux", side_effect=AssertionError("duplicate model call")):
+        assert not decomp.decompose_task(tid).ok
+
+
+def test_manual_promotion_during_the_aux_call_is_not_a_committed_graph(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="root", triage=True)
+
+    def promote(*args, **kwargs):
+        with kbc.connect_closing() as conn:
+            assert kb.specify_triage_task(conn, tid, title="manual")
+        return '{"fanout": true, "tasks": [{"title": "late"}]}', ""
+
+    with patch.object(decomp, "_call_aux", side_effect=promote):
+        assert not decomp.decompose_task(tid, author="loser").ok
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).title == "manual"
+        assert len(kb.list_tasks(conn)) == 1
+
+
 def test_decompose_returns_false_when_task_not_triage(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="x")  # ready, not triage

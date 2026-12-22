@@ -3681,6 +3681,7 @@ def invalidate_descendants_for_parent_reopen(
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
+    require_undecomposed: bool = False,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3694,7 +3695,9 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None:
+        # A losing single-task proposal must not rewrite a graph returned to triage
+        # while its model call was in flight. Explicit specify remains available.
+        if existing is None or (require_undecomposed and _latest_event(conn, task_id, "decomposed")):
             return False
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
@@ -3725,10 +3728,7 @@ def specify_triage_task(
                 "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        _append_event(conn, task_id, "specified", {"changed_fields": changed_fields} if changed_fields else None)
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)

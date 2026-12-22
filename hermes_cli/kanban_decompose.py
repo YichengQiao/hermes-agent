@@ -27,7 +27,7 @@ from hermes_cli.kanban_db_graph import decompose_triage_task
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import profiles as profiles_mod
 from hermes_cli.kanban_specify import (
-    _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body,
+    _call_aux, _extract_json_blob, _task_prompt_fields, _title_body,
 )
 from hermes_cli.kanban_specify import _profile_author as _specify_author
 
@@ -119,6 +119,18 @@ class DecomposeOutcome:
     fanout: bool = False
     child_ids: list[str] | None = None
     new_title: Optional[str] = None
+    replayed: bool = False
+
+
+def _committed_fanout(conn, task_id: str) -> Optional[DecomposeOutcome]:
+    """The graph and its ordered child ids commit together. Links can change later."""
+    event = kb._latest_event(conn, task_id, "decomposed")
+    if event is None:
+        return None
+    ids = kb._json_dict(event["payload"]).get("child_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(cid, str) and cid.strip() for cid in ids):
+        return DecomposeOutcome(task_id, False, "decomposed event has no usable child ids")
+    return DecomposeOutcome(task_id, True, "already decomposed", fanout=True, child_ids=ids, replayed=True)
 
 
 def _profile_author() -> str:
@@ -231,9 +243,12 @@ def _apply_single(task: kb.Task, parsed: dict, routing: _Routing, author: str) -
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
             conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
+            require_undecomposed=True,
         )
-    if not ok:
-        return DecomposeOutcome(task.id, False, "task moved out of triage before promotion")
+        if not ok:
+            return _committed_fanout(conn, task.id) or DecomposeOutcome(
+                task.id, False, "task moved out of triage before promotion",
+            )
     return DecomposeOutcome(task.id, True, "single task (no fanout)", fanout=False, new_title=title_val)
 
 
@@ -288,13 +303,15 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
                 author=author,
                 auto_promote=routing.auto_promote,
             )
+            if child_ids is None:
+                return _committed_fanout(conn, task_id) or DecomposeOutcome(
+                    task_id, False, "task already decomposed or moved out of triage",
+                )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
     except Exception as exc:
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
-    if child_ids is None:
-        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
@@ -306,12 +323,16 @@ def decompose_task(
     author: Optional[str] = None,
     timeout: Optional[int] = None,
 ) -> DecomposeOutcome:
-    """Decompose a triage task into a graph of child tasks. Expected failures
-    (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``."""
-    task, reason = _load_triage_task(task_id)
-    if task is None:
-        return DecomposeOutcome(task_id, False, reason)
+    """Return a committed graph on retry, or ask the model how to decompose a triage task.
+    Without a graph, a non-triage task or an unusable model reply returns ``ok=False``."""
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, task_id)
+        if task is None:
+            return DecomposeOutcome(task_id, False, "unknown task id")
+        if prior := _committed_fanout(conn, task_id):
+            return prior
+        if task.status != "triage":
+            return DecomposeOutcome(task_id, False, f"task is not in triage (status={task.status!r})")
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(

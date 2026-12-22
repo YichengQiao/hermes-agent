@@ -20,6 +20,14 @@ def _dispatcher():
     return kwd._KanbanDispatcher(SimpleNamespace(DEFAULT_BOARD="default"), settings)
 
 
+def test_already_committed_graph_does_not_count_as_new_work():
+    from hermes_cli import kanban_decompose as decomp
+
+    replay = decomp.DecomposeOutcome("root", True, fanout=True, child_ids=["child"], replayed=True)
+    module = SimpleNamespace(decompose_task=lambda *args, **kwargs: replay)
+    assert _dispatcher()._decompose_one(module, "default", "root") == 0
+
+
 def test_auto_decompose_tick_reads_launch_profile_secrets_under_multiplex(monkeypatch, tmp_path):
     import hermes_cli
 

@@ -34,6 +34,11 @@ def closed_and_unviewed(authority, session_id, handle):
         return False
     if live.detached or is_history_mount(live):
         return True
+    return closed_idle_unviewed(live, handle.execution_state, local_target_ended_at(authority, session_id))
+
+
+def local_target_ended_at(authority, session_id):
+    """The current transcript's end stamp, including after a compression moved the target."""
     target = _local_target(authority, session_id)
     row = authority_persistence(authority).sessions.list_row(target) if target else None
-    return closed_idle_unviewed(live, handle.execution_state, row and row.ended_at)
+    return row and row.ended_at

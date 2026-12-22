@@ -71,6 +71,27 @@ def retire_closed(authority, session_id, live, target, idle_stamp):
     return retire_idle(authority, session_id, live, target)
 
 
+async def prepare_idle_retirement(authority, session_id, live):
+    """Check the local row off-loop before the drain's final rescan and viewer-close checks."""
+    from functools import partial
+    from gateway.session_acp_lifecycle import end_idle_acp_session
+    from gateway.session_cron import _local_cron_policy
+    from gateway.session_local_close import local_target_ended_at
+    from gateway.session_runtime_workers import tracked_write
+
+    policy = _local_cron_policy(authority, live.source)
+    if policy is None:
+        await tracked_write(authority, partial(end_idle_acp_session, authority, session_id))
+        return
+
+    # A scheduled fire has no viewer to detach. The scheduler owns the end stamp and its
+    # reason. Only treat an already ended target as closed, and never a continued Inbox item.
+    stamp = live.event_stream.execution
+    ended_at = await asyncio.to_thread(local_target_ended_at, authority, session_id)
+    if ended_at is not None and not live.rescan and _local_cron_policy(authority, live.source) is policy:
+        live.closed_stamp = (stamp,)
+
+
 def retire_at_idle(authority, ref, live):
     """The drain's idle exit: an API conversation between requests, or a closed local one whose
     close ran while this drain was alive."""

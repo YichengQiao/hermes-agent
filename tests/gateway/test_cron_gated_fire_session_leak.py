@@ -208,6 +208,73 @@ async def _retry(owner, authority, db, job, row):
             {p.name: p.read_text() for p in (owner.home / 'scripts').glob('*.count')}) == before
 
 
+def test_finished_fire_leaves_memory_and_can_be_retried(owner, monkeypatch):
+    from gateway import session_retirement
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_active_list import active_list
+
+    # The scheduler's last status poll can briefly restore a session that already retired.
+    monkeypatch.setattr(session_retirement, 'RESTORED_IDLE_S', 0.05)
+    job = _jobs(owner.home)['real']
+
+    async def probe():
+        _, authority, db = await _serve(owner.home)
+        try:
+            row = await _fire(owner, authority, db, job, agent=True)
+            sid = row['target_session_id']
+            conn = AuthorityConnection(authority, None, {'user_id': 'owner'}, operator=True)
+            live = await conn.list_sessions(None, {'scope': 'live'})
+            active = await active_list(conn, None, {})
+            assert not any(item['session_id'] == sid for item in live['sessions']), live
+            assert not any(item['id'] == sid for item in active['sessions']), active
+            assert sid in authority.retired_routes
+            await async_wait_until(lambda: sid not in authority.sessions, timeout=5)
+            assert db.sessions.get(sid).end_reason == 'cron_complete'
+            await _retry(owner, authority, db, job, row)
+            await async_wait_until(lambda: sid not in authority.sessions, timeout=5)
+        finally:
+            _stop(authority, db)
+
+    asyncio.run(probe())
+
+
+def test_idle_fire_keeps_an_open_target_or_attached_viewer(owner, monkeypatch):
+    from cron import scheduler
+    from gateway import session_cron
+    from gateway.session_contract import SessionRef
+
+    # Simulate a run that returned without stamping its row. An idle FIFO alone cannot close it.
+    monkeypatch.setattr(scheduler, 'run_job', lambda *a, **kw: (True, 'doc', 'answer', None))
+    job = _jobs(owner.home)['real']
+
+    async def probe():
+        _, authority, db = await _serve(owner.home)
+        try:
+            receipt = await session_cron.operation(authority, 'submit', dict(
+                job_id=job['id'], request_id='fire', extra_prompt=None))
+            sid = receipt['session_id']
+            await _settled(authority)
+            live = authority.sessions[sid]
+            assert db.sessions.get(sid).ended_at is None
+            assert live.closed_stamp is None
+
+            ref = SessionRef(authority.profile_id, sid)
+            actor = session_cron._actor(authority, None)
+            viewer = await authority.attach(actor, ref)
+            db.sessions.end(sid, 'cron_complete')
+            authority._schedule(ref)
+            await live.task
+            assert authority.sessions[sid] is live
+            await authority.detach(actor, viewer.subscription_id)
+            authority._schedule(ref)
+            await live.task
+            assert sid not in authority.sessions
+        finally:
+            _stop(authority, db)
+
+    asyncio.run(probe())
+
+
 def test_gated_ticks_end_rows_retain_receipts_and_never_replay(owner):
     jobs = _jobs(owner.home)
 

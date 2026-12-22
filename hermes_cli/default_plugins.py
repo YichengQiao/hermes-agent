@@ -296,9 +296,9 @@ def fetch_policy(home: Path) -> str:
     ``"unreadable"`` for *home* (managed overlay applied). Nothing is fetched unless allowed, but an
     unreadable config keeps the home owed, so a repaired file is picked up. Read without binding the
     profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up."""
-    from hermes_constants import get_managed_system
+    from hermes_cli.config_backend import CONFIG_FILENAME, file_mode_manager
     # One boot pass can visit several profiles. Check the destination before any catalog work.
-    if get_managed_system(home) is not None:
+    if file_mode_manager(home / CONFIG_FILENAME) is not None:
         return "denied"
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"

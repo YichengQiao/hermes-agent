@@ -232,6 +232,15 @@ def test_migrate_all_homes_migrates_only_the_profile_that_used_it(tmp_path, monk
     assert len(said) == 1 and str(a) in said[0]
 
 
+def test_managed_sibling_ignores_the_launch_homes_opt_out(tmp_path, monkeypatch):
+    launch = _home(tmp_path, "launch")
+    sibling = _home(tmp_path, "sibling", env="HASS_TOKEN=abc\n")
+    (sibling / ".managed").touch()
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    monkeypatch.setenv("HERMES_MANAGED", "false")
+    assert lcm.migrate_home(sibling, install=lambda name: pytest.fail(name)) == []
+
+
 def test_managed_home_skips_left_core_migration_before_recording_scope(tmp_path, monkeypatch):
     home = _home(tmp_path, env="HASS_TOKEN=abc\n", config="platform_toolsets:\n  cli: [hermes-cli]\n")
     monkeypatch.setenv("HERMES_HOME", str(home))

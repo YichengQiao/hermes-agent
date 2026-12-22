@@ -262,11 +262,10 @@ def test_managed_home_skips_default_plugins_before_boot_or_install(tmp_path, mon
     assert config.read_bytes() == original
     assert not (home / "plugins").exists()
     assert default_plugins.step_install_default_plugins()["skipped"] == "lazy-installs-disabled"
-    if managed == "marker":
-        sibling = tmp_path / "unmanaged"
-        sibling.mkdir()
-        default_plugins.install_defaults(sibling, entries=[_entry("accent-picker")])
-        assert installs == [(sibling, "accent-picker")]
+    sibling = tmp_path / "unmanaged"
+    sibling.mkdir()
+    default_plugins.install_defaults(sibling, entries=[_entry("accent-picker")])
+    assert installs == [(sibling, "accent-picker")]
 
 
 def test_a_home_that_turned_lazy_installs_off_fetches_nothing(tmp_path, installs):

@@ -5,6 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -979,64 +980,54 @@ def test_localized_european_access_denied_uses_fallback_paths(detail):
     assert gateway_windows._should_fall_back(1, detail)
 
 
-def test_is_scheduled_task_disabled_reads_xml_enabled_leaf(monkeypatch):
-    """Locale-independent check matches verify_windows_task (false or empty <Enabled/> => disabled;
-    true, missing <Enabled>, or unqueryable XML => False)."""
-    base = gateway_windows._build_scheduled_task_xml(
-        "Hermes_Gateway", Path(r"C:\Users\u\AppData\Local\hermes\gateway-service\Hermes_Gateway.vbs"), None
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [("<Enabled>true</Enabled>", True), ("<Enabled>false</Enabled>", False), ("<Enabled/>", False), ("", True)],
+)
+def test_scheduled_task_enabled_ignores_trigger_state(setting, expected):
+    xml = (
+        "<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>"
+        f"<Settings>{setting}</Settings></Task>"
     )
-    disabled_xml = base.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>", 1)
-    # Replace Settings/Enabled specifically (Triggers/LogonTrigger also has <Enabled>true</Enabled>)
-    disabled_settings_xml = base.replace(
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>true</Enabled>",
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>false</Enabled>",
-    )
-    empty_settings_xml = base.replace(
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>true</Enabled>",
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled></Enabled>",
-    )
-    omitted_settings_xml = base.replace(
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>true</Enabled>",
-        "<AllowStartOnDemand>true</AllowStartOnDemand>",
-    )
-
-    assert not gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml=base)
-    assert not gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml=disabled_xml)
-    assert gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml=disabled_settings_xml)
-    assert gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml=empty_settings_xml)
-    assert not gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml=omitted_settings_xml)
-    assert not gateway_windows.is_scheduled_task_disabled("Hermes_Gateway", registered_xml="not-xml")
-    monkeypatch.setattr(gateway_windows, "_query_scheduled_task_xml", lambda _name: None)
-    assert not gateway_windows.is_scheduled_task_disabled("Hermes_Gateway")
+    assert gateway_windows._scheduled_task_enabled(xml) is expected
 
 
-def test_status_warns_and_prints_recovery_when_scheduled_task_is_disabled(monkeypatch, capsys):
-    """When the Windows Scheduled Task is disabled, `hermes gateway status` prints a warning mark
-    and recovery instructions rather than a misleading green checkmark."""
-    base = gateway_windows._build_scheduled_task_xml(
-        "Hermes_Gateway", Path(r"C:\Users\u\AppData\Local\hermes\gateway-service\Hermes_Gateway.vbs"), None
-    )
-    disabled_xml = base.replace(
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>true</Enabled>",
-        "<AllowStartOnDemand>true</AllowStartOnDemand>\n    <Enabled>false</Enabled>",
-    )
+def test_scheduled_task_enabled_unknown_for_malformed_export():
+    assert gateway_windows._scheduled_task_enabled("not-xml") is None
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_status_checks_scheduled_task_once(monkeypatch, capsys, readable):
+    """Use the same export for the disabled warning and template drift, even on query failure."""
+    launcher = Path("Hermes_Gateway.vbs")
+    disabled_xml = _PRE_HARDENING_TASK_XML.replace("<Settings>", "<Settings><Enabled>false</Enabled>")
     monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
     monkeypatch.setattr(gateway_windows, "_print_start_attestation_warning", lambda: None)
     monkeypatch.setattr(gateway_windows, "get_task_name", lambda: "Hermes_Gateway")
     monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: True)
     monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: False)
-    monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: [])
+    monkeypatch.setattr(gateway_windows, "_gateway_pids", list)
     monkeypatch.setattr(gateway_windows, "autostart_problem", lambda: None)
-    monkeypatch.setattr(gateway_windows, "query_task_status", lambda: {"status": "Disabled"})
-    monkeypatch.setattr(gateway_windows, "_query_scheduled_task_xml", lambda _name: disabled_xml)
-    monkeypatch.setattr(gateway_windows, "_print_scheduled_task_drift", lambda _name: None)
+    monkeypatch.setattr(gateway_windows, "query_task_status", dict)
+    monkeypatch.setattr(gateway_windows, "get_task_script_path", lambda: launcher)
+    monkeypatch.setattr(gateway_windows, "_resolve_task_user", lambda: None)
+    query = Mock(return_value=disabled_xml if readable else None)
+    monkeypatch.setattr(gateway_windows, "_query_scheduled_task_xml", query)
     monkeypatch.setattr("hermes_cli.gateway_windows_legacy.warn_legacy_launchers", lambda: None)
 
     gateway_windows.status()
     out = capsys.readouterr().out
 
+    query.assert_called_once_with("Hermes_Gateway")
+    if not readable:
+        assert "? Scheduled Task registered: Hermes_Gateway" in out
+        assert "Could not verify" in out
+        assert "predates" not in out
+        assert "/ENABLE" not in out
+        return
     assert "⚠ Scheduled Task registered: Hermes_Gateway" in out
     assert "✓ Scheduled Task registered: Hermes_Gateway" not in out
     assert 'Scheduled Task "Hermes_Gateway" is disabled' in out
+    assert "missing: RestartOnFailure" in out
     assert 'schtasks /Change /TN "Hermes_Gateway" /ENABLE' in out
     assert "hermes gateway install" in out

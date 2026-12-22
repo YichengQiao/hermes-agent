@@ -114,6 +114,7 @@ def _windows(monkeypatch, tmp_path, installed: str | None, pids: list[int]):
     from hermes_cli import gateway_windows as gwin
     entry = tmp_path / "Hermes Gateway.lnk"
     entry.write_text("", encoding="utf-8")
+    monkeypatch.setattr(gwin, "_query_scheduled_task_xml", lambda _name: "<Task/>")
     for name in ("_print_start_attestation_warning", "_print_scheduled_task_drift"):
         monkeypatch.setattr(gwin, name, lambda *a, **k: None)
     monkeypatch.setattr(gwin, "get_task_name", lambda: "Hermes Gateway")

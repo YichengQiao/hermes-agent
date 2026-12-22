@@ -45,9 +45,7 @@ logger = logging.getLogger(__name__)
 
 # Short timeouts: schtasks occasionally wedges and we don't want to hang forever.
 _SCHTASKS_TIMEOUT_S = 15
-# Patterns in schtasks stderr that mean "fall back to the Startup folder".
-# schtasks' localized "access is denied" (en/de/fr/it/pt/nl/pl/ru/tr/es/cs/zh-Hans/zh-Hant/ja/ko):
-# one vocabulary for both the elevated-install offer and the Startup-folder fallback.
+# Share localized schtasks denial patterns between elevation and the Startup-folder fallback.
 _ACCESS_DENIED_WORDS = (
     r"access is denied|zugriff verweigert|accès refusé|accesso negato|acesso negado|"
     r"toegang geweigerd|odmowa dostępu|отказано в доступе|erişim engellendi|"
@@ -1554,35 +1552,26 @@ def compare_scheduled_task_drift(registered_xml: str, template_xml: str) -> list
     return drift
 
 
-def scheduled_task_drift(task_name: str) -> list[str]:
+def scheduled_task_drift(task_name: str, registered_xml: str | None = None) -> list[str]:
     """Drift fragments between the registered task and ``_build_scheduled_task_xml``; empty when
     aligned or when the task cannot be queried."""
-    registered = _query_scheduled_task_xml(task_name)
+    registered = registered_xml if registered_xml is not None else _query_scheduled_task_xml(task_name)
     if registered is None:
         return []
     template = _build_scheduled_task_xml(task_name, get_task_script_path().with_suffix(".vbs"), _resolve_task_user())
     return compare_scheduled_task_drift(registered, template)
 
 
-def is_scheduled_task_disabled(task_name: str, *, registered_xml: str | None = None) -> bool:
-    """True when the registered task's XML explicitly disables it (``Task/Settings/Enabled`` != ``true``).
-
-    Matches ``verify_windows_task`` (which raises ``service_disabled`` on ``false`` or empty ``<Enabled/>``)
-    while remaining locale-independent and failing open when the XML cannot be queried or parsed.
-    """
-    xml = registered_xml if registered_xml is not None else _query_scheduled_task_xml(task_name)
-    if not xml:
-        return False
-    leaves = _task_xml_leaf_values(xml)
-    if leaves is None or "Task/Settings/Enabled" not in leaves:
-        return False
-    return leaves["Task/Settings/Enabled"].strip().lower() != "true"
+def _scheduled_task_enabled(xml: str | None) -> bool | None:
+    """An omitted setting defaults to enabled. An unreadable export has unknown state."""
+    leaves = _task_xml_leaf_values(xml) if xml else None
+    return None if leaves is None else leaves.get("Task/Settings/Enabled", "true").lower() == "true"
 
 
-def _print_scheduled_task_drift(task_name: str) -> None:
+def _print_scheduled_task_drift(task_name: str, registered_xml: str | None = None) -> None:
     """Warn when the registered task predates the current template (status is read-only; the
     repair runs from ``start()`` / ``hermes update`` via ``reconcile_scheduled_task``)."""
-    drift = scheduled_task_drift(task_name)
+    drift = scheduled_task_drift(task_name, registered_xml)
     if drift:
         print(f"⚠ Scheduled Task registration predates the current template ({'; '.join(drift)})")
         print("  Repair: hermes gateway start  (or: hermes gateway install)")
@@ -1767,21 +1756,16 @@ def status(deep: bool = False) -> None:
     startup_installed = is_startup_entry_installed()
     pids = _gateway_pids()
     problem = autostart_problem() if task_installed or startup_installed else None
-    task_disabled = is_scheduled_task_disabled(task_name) if task_installed else False
-    mark = "⚠" if (problem or task_disabled) else "✓"
 
     if task_installed:
-        print(f"{mark} Scheduled Task registered: {task_name}")
-        info = query_task_status()
-        for key in ("status", "last run time", "last run result"):
-            if key in info:
-                print(f"  {key.title()}: {info[key]}")
-        if task_disabled:
-            print(f'⚠ Scheduled Task "{task_name}" is disabled — Hermes Desktop cannot auto-start the gateway.')
-            print(f'  Re-enable in Task Scheduler or an elevated prompt: schtasks /Change /TN "{task_name}" /ENABLE')
-            print("  Or re-register: hermes gateway install")
-        _print_scheduled_task_drift(task_name)
+        from hermes_cli.gateway_status_notes import print_windows_task_status
+
+        xml = _query_scheduled_task_xml(task_name)
+        print_windows_task_status(task_name, query_task_status(), enabled=_scheduled_task_enabled(xml), problem=bool(problem))
+        if xml:
+            _print_scheduled_task_drift(task_name, xml)
     elif startup_installed:
+        mark = "⚠" if problem else "✓"
         entry = get_startup_entry_path()
         print(f"{mark} Windows login item installed: {entry if entry.exists() else _legacy_startup_entry_path()}")
     else:

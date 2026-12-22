@@ -11,6 +11,21 @@ if TYPE_CHECKING:
     from hermes_cli.gateway import GatewayRuntimeSnapshot
 
 
+def print_windows_task_status(task_name: str, info: dict[str, str], *, enabled: bool | None, problem: bool) -> None:
+    """Show registration and recovery guidance without relying on localized status text."""
+    mark = "⚠" if problem or enabled is False else ("?" if enabled is None else "✓")
+    print(f"{mark} Scheduled Task registered: {task_name}")
+    for key in ("status", "last run time", "last run result"):
+        if key in info:
+            print(f"  {key.title()}: {info[key]}")
+    if enabled is None:
+        print("  Could not verify whether the Scheduled Task is enabled.")
+    elif not enabled:
+        print(f'⚠ Scheduled Task "{task_name}" is disabled — Hermes Desktop cannot auto-start the gateway.')
+        print(f'  Re-enable in Task Scheduler or an elevated prompt: schtasks /Change /TN "{task_name}" /ENABLE')
+        print("  Or re-register: hermes gateway install")
+
+
 def gateway_manager_label(snapshot: GatewayRuntimeSnapshot) -> str:
     """A host's available service manager does not prove it supervises a visible process."""
     if snapshot.has_process_service_mismatch or (

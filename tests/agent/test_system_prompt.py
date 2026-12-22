@@ -961,11 +961,45 @@ class TestConversationStartedTwoLine:
         assert "Conversation started:" in vol
         assert "as of the last context rebuild" not in vol
 
+    @pytest.mark.parametrize(("start", "rebuilt", "expected"), [
+        ((3, 7, 9), (3, 9, 9), "Saturday, March 07, 2026 (America/Chicago, CST, UTC-06:00)"),
+        ((10, 31, 9), (11, 2, 9), "Saturday, October 31, 2026 (America/Chicago, CDT, UTC-05:00)"),
+        ((3, 8, 1), (3, 8, 4), "Sunday, March 08, 2026 (America/Chicago, CST, UTC-06:00)"),
+    ])
+    def test_start_zone_survives_dst_rebuild(self, start, rebuilt, expected):
+        from agent.system_prompt import _timestamp_line
+
+        zone = ZoneInfo("America/Chicago")
+        agent = self._agent("imported")
+        agent.session_start = datetime(2026, *start, tzinfo=zone)
+        current = datetime(2026, *rebuilt, tzinfo=zone)
+        with patch("hermes_time.get_timezone", return_value=zone), patch("hermes_time.now", return_value=current):
+            line = _timestamp_line(agent)
+            assert line.splitlines()[0] == f"Conversation started: {expected}"
+            assert ("as of the last context rebuild" in line) == (start[:2] != rebuilt[:2])
+            agent._bot_chat_timeless_prompt = True
+            assert _timestamp_line(agent).startswith(f"Timezone: America/Chicago, {current.tzname()}, ")
+
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs a POSIX process timezone switch")
+    def test_server_local_start_near_midnight_keeps_its_date(self, monkeypatch):
+        from agent.system_prompt import _timestamp_line
+
+        try:
+            with monkeypatch.context() as env:
+                env.setenv("TZ", "America/Chicago")
+                time.tzset()
+                current = datetime(2026, 11, 2, 9).astimezone()
+                with patch("hermes_time.get_timezone", return_value=None), patch("hermes_time.now", return_value=current):
+                    line = _timestamp_line(self._agent("20261031_003000_start"))
+                assert line.startswith("Conversation started: Saturday, October 31, 2026 (CDT, UTC-05:00)")
+        finally:
+            time.tzset()
+
     def test_surrogate_zone_name_does_not_abort_prompt(self):
         # Windows cp1252 zone name decoded under a UTF-8 LC_CTYPE; strftime("%Z") raised (#102910).
         from datetime import timedelta, timezone
         current = datetime(2026, 7, 14, 13, 5, tzinfo=timezone(timedelta(hours=2), "Paris, Madrid (heure d'\udce9t\udce9)"))
-        with patch("hermes_time.now", return_value=current):
+        with patch("hermes_time.now", return_value=current), patch("hermes_time.get_timezone", return_value=current.tzinfo):
             vol = self._volatile(self._agent("20260714_090000_fresh"))
 
         json.dumps(vol, ensure_ascii=False).encode("utf-8")

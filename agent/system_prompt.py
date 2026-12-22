@@ -180,7 +180,7 @@ def _plugin_section_blocks(sections: tuple, position: str) -> list[str]:
     return [block] if block else []
 
 
-def _session_start_like(agent: Any, now: Any) -> Any:
+def _session_start_like(agent: Any, now: Any, *, server_local: bool = False) -> Any:
     """Best-known conversation start time, or ``now`` as a fallback.
     ``Conversation started:`` must be byte-stable across rebuilds (compression,
     resume, fresh gateway turns), so prefer immutable sources in order: the
@@ -200,18 +200,12 @@ def _session_start_like(agent: Any, now: Any) -> Any:
     """
     from datetime import datetime
     def _to_display_tz(dt: Any) -> Any:
-        if dt.tzinfo is None:
-            try:
-                # The offset in force at dt, not today's: a stamp from the other DST half differs by an hour.
-                dt = dt.astimezone()
-            except (ValueError, OSError):
-                pass
-        if getattr(now, "tzinfo", None) is not None and dt.tzinfo is not None:
-            try:
-                dt = dt.astimezone(now.tzinfo)
-            except (ValueError, OSError):
-                pass
-        return dt
+        # In server-local mode now.tzinfo is a fixed offset. Let the OS resolve the
+        # offset at the start instant instead, or a 00:30 start can move to yesterday.
+        try:
+            return dt.astimezone(None if server_local else now.tzinfo)
+        except (ValueError, OSError):
+            return dt
     session_id = getattr(agent, "session_id", None)
     db = getattr(agent, "_session_db", None)
     try:
@@ -538,13 +532,12 @@ def _telegram_rich_messages_enabled() -> bool:
         return False
 
 
-def _zone_bits(now: Any, tz: Any) -> list[str]:
-    """IANA key, abbreviation (if different) and UTC offset — all constant for
-    the day, so the byte-stable date line stays cacheable."""
+def _zone_bits(instant: Any, tz: Any) -> list[str]:
+    """IANA key, abbreviation and UTC offset in effect at the displayed instant."""
     _iana = getattr(tz, "key", None)
     from hermes_time import safe_strftime
-    _abbrev = safe_strftime(now, "%Z")
-    _offset = safe_strftime(now, "%z")  # '-0400' -> 'UTC-04:00'
+    _abbrev = safe_strftime(instant, "%Z")
+    _offset = safe_strftime(instant, "%z")  # '-0400' -> 'UTC-04:00'
     bits = [_iana] if _iana else []
     if _abbrev and _abbrev != _iana:
         bits.append(_abbrev)
@@ -559,9 +552,11 @@ def _timestamp_line(agent: Any) -> str:
     rebuild days (the cache prefix is already invalidated at that boundary)."""
     from hermes_time import get_timezone as _hermes_tz, now as _hermes_now, safe_strftime
     now = _hermes_now()
-    _bits = _zone_bits(now, _hermes_tz())
+    tz = _hermes_tz()
+    _start = _session_start_like(agent, now, server_local=tz is None)
+    timeless = getattr(agent, "_bot_chat_timeless_prompt", False)
+    _bits = _zone_bits(now if timeless else _start, tz)
     _zone_suffix = f" ({', '.join(_bits)})" if _bits else ""
-    _start = _session_start_like(agent, now)
     timestamp_line = f"Conversation started: {safe_strftime(_start, '%A, %B %d, %Y')}{_zone_suffix}"
     # Second line (maintainer design, salvaging #96224's anchor): long-lived sessions — Bot Mode
     # forever-chats, messenger channels people never close — span many days and many compactions. A lone
@@ -573,7 +568,7 @@ def _timestamp_line(agent: Any) -> str:
     if now.strftime("%Y%m%d") != _start.strftime("%Y%m%d"):
         timestamp_line += (f"\nToday's date (as of the last context rebuild): {safe_strftime(now, '%A, %B %d, %Y')} "
                            "— trust this over the start date for what day it is now; query tools for exact time.")
-    if getattr(agent, "_bot_chat_timeless_prompt", False):
+    if timeless:
         timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
                ("Provider", agent.provider), ("Platform", agent.platform))

@@ -463,6 +463,36 @@ def _block_ids(block: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]
     return [(mid, m) for m in models if isinstance(m, dict) and (mid := str(m.get("id") or "").strip())]
 
 
+def openrouter_catalog_path() -> Path:
+    return _cache_path().with_name("openrouter_curated_catalog.json")
+
+
+@dataclass(frozen=True)
+class OpenRouterSnapshot:
+    curated: list[tuple[str, str]]
+    in_ttl: bool
+    matches_manifest: bool
+
+
+def read_openrouter_snapshot(endpoint: str) -> OpenRouterSnapshot | None:
+    """Read picks filtered by this endpoint. Legacy snapshots always used the global catalog."""
+    try:
+        with open(openrouter_catalog_path(), encoding="utf-8-sig") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(obj, dict) or obj.get("endpoint", "") != endpoint or not isinstance(items := obj.get("curated"), list):
+        return None
+    curated = [(str(it[0]), str(it[1])) for it in items if isinstance(it, list) and len(it) == 2]
+    if not curated:
+        return None
+    try:
+        in_ttl = time.time() - float(obj.get("fetched_at", 0)) <= refresh_interval_seconds()
+    except (TypeError, ValueError):
+        in_ttl = False
+    return OpenRouterSnapshot(curated, in_ttl, obj.get("manifest_at") == manifest_written_at())
+
+
 def get_curated_openrouter_models() -> list[tuple[str, str]] | None:
     """OpenRouter's curated ``[(id, description), ...]`` from the manifest."""
     rows = _block_ids(_get_provider_block("openrouter"))

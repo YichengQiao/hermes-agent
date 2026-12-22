@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -22,16 +23,24 @@ import urllib.request
 import urllib.error
 import time
 from pathlib import Path
-from typing import Any, NamedTuple, Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from typing import TypeGuard
 
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
+from agent.secret_scope import UnscopedSecretError
 from hermes_cli.route_identity import normalize_route_base_url
+from hermes_cli.runtime_provider_backends import _openrouter_endpoint
+from hermes_constants import OPENROUTER_BASE_URL
 from hermes_cli.urllib_security import open_credentialed_url
 from hermes_cli.version_info import hermes_user_agent
+from hermes_cli.model_catalog import (
+    openrouter_catalog_path as _openrouter_catalog_disk_path,
+    read_openrouter_snapshot,
+    refresh_interval_seconds as _openrouter_catalog_disk_ttl,
+)
 from hermes_cli.models_catalog_static import (
     CuratedFallbackModels,
     CANONICAL_PROVIDERS,
@@ -137,54 +146,26 @@ def _custom_provider_ssl_context(base_url: str):
     return verify
 
 
-# The curated OpenRouter list (the manifest's picks filtered by the live ~686KB /api/v1/models
-# catalog) is persisted so a picker open does not re-download that catalog. It records the manifest
-# it was filtered from: a replaced manifest makes it stale at once, whatever its age.
-
-
-def _openrouter_catalog_disk_ttl() -> float:
-    """Same TTL as the catalog manifest this list is filtered from (honours ``model_catalog.ttl_minutes``)."""
-    from hermes_cli.model_catalog import refresh_interval_seconds
-
-    return refresh_interval_seconds()
-
-
-def _openrouter_catalog_disk_path() -> Path:
-    from hermes_constants import get_hermes_home
-
-    return get_hermes_home() / "cache" / "openrouter_curated_catalog.json"
-
-
-class _OpenRouterSnapshot(NamedTuple):
-    curated: list[tuple[str, str]]
-    in_ttl: bool
-    matches_manifest: bool
-
-
-def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
-    """The persisted curated list, or None (missing, corrupt or empty)."""
-    from hermes_cli.model_catalog import manifest_written_at
-
-    obj = _read_json_cache(_openrouter_catalog_disk_path())
-    if obj is None or not isinstance(items := obj.get("curated"), list):
-        return None
-    curated = [(str(it[0]), str(it[1])) for it in items if isinstance(it, (list, tuple)) and len(it) == 2]
-    if not curated:
-        return None
+def _openrouter_discovery_url() -> str:
+    """Use the inference route for OpenRouter, without resolving or sending a key."""
     try:
-        in_ttl = time.time() - float(obj.get("fetched_at", 0)) <= _openrouter_catalog_disk_ttl()
-    except (TypeError, ValueError):
-        in_ttl = False
-    return _OpenRouterSnapshot(curated, in_ttl, obj.get("manifest_at") == manifest_written_at())
+        base, _, _, is_openrouter = _openrouter_endpoint("openrouter", _get_model_config_dict(), None)
+    except UnscopedSecretError:
+        return _OPENROUTER_CATALOG_URL
+    if not is_openrouter or base == OPENROUTER_BASE_URL:
+        return _OPENROUTER_CATALOG_URL
+    return f"{base}/models"
 
 
-def _write_openrouter_catalog_disk(curated: list[tuple[str, str]], manifest_at: float) -> None:
+def _write_openrouter_catalog_disk(curated: list[tuple[str, str]], manifest_at: float, endpoint: str) -> None:
     try:
         _write_json_cache(
             _openrouter_catalog_disk_path(),
-            {"fetched_at": time.time(), "manifest_at": manifest_at, "curated": [list(c) for c in curated]})
+            {"fetched_at": time.time(), "manifest_at": manifest_at, "endpoint": endpoint, "curated": curated})
     except Exception as exc:
         logger.debug("openrouter curated catalog disk write failed: %s", exc)
+
+
 _ai_gateway_catalog_cache: list[tuple[str, str]] | None = None
 
 
@@ -651,14 +632,21 @@ def fetch_openrouter_models(
 
     A list from the current manifest refreshes in the background on expiry. ``cache_only``
     also avoids waiting when the manifest changed or the list is missing."""
-    snapshot = _read_openrouter_catalog_disk()
+    url = _openrouter_discovery_url()
+    if not url.lower().startswith(("https://", "http://")):
+        return []
+    # A mirror URL may contain private routing information. Persist only its fingerprint.
+    endpoint = "" if url == _OPENROUTER_CATALOG_URL else hashlib.blake2b(url.encode(), digest_size=16).hexdigest()
+    snapshot = read_openrouter_snapshot(endpoint)
     if snapshot is not None and snapshot.matches_manifest and not force_refresh:
         if not snapshot.in_ttl:
             _spawn_swr_refresh("openrouter")
         return list(snapshot.curated)
     if cache_only:
         _spawn_swr_refresh("openrouter")
-        return list(snapshot.curated if snapshot is not None else OPENROUTER_MODELS)
+        if snapshot is not None:
+            return list(snapshot.curated)
+        return [] if endpoint else list(OPENROUTER_MODELS)
 
     # Remote catalog manifest first, in-repo snapshot when unreachable; the live /v1/models filter
     # (tool support, free pricing) is applied on top either way.
@@ -671,14 +659,14 @@ def fetch_openrouter_models(
     fallback = list(remote) if remote else list(OPENROUTER_MODELS)
     previous = list(snapshot.curated) if snapshot is not None else None
 
-    live = _fetch_live_catalog_index(_OPENROUTER_CATALOG_URL, timeout, _urlopen_model_catalog_request)
+    live = _fetch_live_catalog_index(url, timeout, _urlopen_model_catalog_request)
     if live is None:
-        return previous or fallback
+        return previous or ([] if endpoint else fallback)
     live_items, live_by_id = live
 
-    # Free warm-up for the reasoning-capability cache: same payload the caps fetch would pull.
     global _openrouter_reasoning_caps_cache
-    seeded = _seed_reasoning_caps(_OPENROUTER_CATALOG_URL, live_items)
+    # The in-process capabilities cache is global. Never seed it with a regional response.
+    seeded = None if endpoint else _seed_reasoning_caps(url, live_items)
     if _openrouter_reasoning_caps_cache is None and seeded is not None:
         _openrouter_reasoning_caps_cache = seeded
 
@@ -696,10 +684,13 @@ def fetch_openrouter_models(
         curated.append((preferred_id, desc))
 
     if not curated:
-        return previous or fallback
-    if not curated[0][1]:
+        if not endpoint:
+            return previous or fallback
+        # A private or regional catalog may have no overlap with the global picks.
+        curated = [(mid, "") for mid, item in live_by_id.items() if _openrouter_model_supports_tools(item)]
+    if curated and not curated[0][1]:
         curated[0] = (curated[0][0], "recommended")
-    _write_openrouter_catalog_disk(curated, manifest_at)
+    _write_openrouter_catalog_disk(curated, manifest_at, endpoint)
     return list(curated)
 
 
@@ -1800,9 +1791,11 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         _swr_refresh_inflight.add(inflight_key)
 
     def _default_refresh():
+        # Bind the cache entry to the route that started the fetch, even if the
+        # user switches endpoints while the request is in flight.
+        fp = _credential_fingerprint(cache_key)
         live = provider_model_ids(cache_key, force_refresh=True)
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
-            fp = _credential_fingerprint(cache_key)
             return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key))
         return None
 
@@ -1836,9 +1829,9 @@ def _credential_fingerprint(provider: str) -> str:
     stable principal selected by its read-only resolver: routine token and pool-state writes must
     not discard an account-scoped catalog, while a real account switch must invalidate it.
     """
-    import hashlib
-
     parts: list[str] = []
+    if provider == "openrouter":
+        parts.append(f"catalog={_openrouter_discovery_url()}")
     try:
         from hermes_cli.auth import PROVIDER_REGISTRY
         pcfg = PROVIDER_REGISTRY.get(provider)
@@ -1984,6 +1977,12 @@ def cached_provider_model_ids(
     if not normalized:
         return []
     is_ollama = normalized == "ollama"
+    # The curated snapshot already handles stale reads and outages. A second
+    # cache would resurrect models removed by an authoritative empty response.
+    if (normalized == "openrouter" and _openrouter_discovery_url() != _OPENROUTER_CATALOG_URL
+            and not _configured_relay_base_url(normalized)):
+        rows = fetch_openrouter_models(force_refresh=force_refresh, cache_only=non_blocking and not force_refresh)
+        return _chat_catalog_rows([mid for mid, _ in rows])
 
     cache = _load_provider_models_cache()
     fp = _credential_fingerprint(normalized)

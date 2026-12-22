@@ -513,8 +513,12 @@ def _live_or_curated_ids(slug: str, curated: dict, *fallback_keys: str, merge_mo
     # Only OpenRouter's curated cache tracks the manifest. A relay owns its own catalog instead.
     if _uses_curated_openrouter(slug):
         model_ids = [mid for mid, _ in fetch_openrouter_models(cache_only=non_blocking)]
-    else:
-        model_ids = cached_provider_model_ids(slug, non_blocking=non_blocking)
+        # The curated reader owns fallback policy. A cold regional catalog must
+        # not be filled back in from the global picker list below.
+        if not model_ids and incomplete is not None:
+            incomplete.add(slug)
+        return without_generation_models(model_ids)
+    model_ids = cached_provider_model_ids(slug, non_blocking=non_blocking)
     if not model_ids:
         if incomplete is not None:
             incomplete.add(slug)

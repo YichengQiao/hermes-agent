@@ -12,7 +12,7 @@ from persistence.sqlite._schema import _parse_schema_columns
 from persistence.sqlite._schema_ddl import SCHEMA_SQL
 from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.sql_common import (
-    _PREVIEW_ELIGIBLE_SQL, _PREVIEW_RAW_SELECT, _sql_preview_raw, _sql_session_last_active,
+    _PREVIEW_ELIGIBLE_SQL, _PREVIEW_RAW_SELECT, _sql_last_message_at, _sql_preview_raw, _sql_session_last_active,
 )
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 from persistence.sqlite.conversation._store.rules import (
@@ -32,6 +32,7 @@ def _rich_select(
     return f"""
             SELECT {select_cols}{prompt_select or ""},
                 {preview_expr},
+                {_sql_last_message_at()} AS _last_message_at,
                 {_sql_session_last_active("s")} AS last_active
             FROM sessions s
             {prompt_join}

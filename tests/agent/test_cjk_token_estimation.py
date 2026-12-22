@@ -111,6 +111,41 @@ def test_mixed_cyrillic_and_ascii_code_counts_ascii_at_one_byte():
     assert estimate_tokens_rough(code) > (len(code) + 3) // 4
 
 
+def test_tool_schemas_use_the_same_text_estimate_as_the_system_prompt(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from agent import model_metadata as metadata
+    from agent.turn_context import _preflight_request_tokens
+
+    monkeypatch.setattr(metadata, "_TOOLS_TOKENS_CACHE", {})
+    parameters = {"type": "object", "properties": {
+        "id": {"type": "string", "description": "完整的订单编号，保留开头的零。"},
+    }}
+    lookup = {"name": "lookup", "description": "查询包裹状态和预计到达时间。", "parameters": parameters}
+    flat = {"name": "status", "description": "Проверить статус заказа"}
+    tools = [{"type": "function", "function": lookup}, flat]
+    fields = (lookup["name"] + lookup["description"] + json.dumps(parameters, ensure_ascii=False, separators=(",", ":"))
+              + flat["name"] + flat["description"] + "{}")
+    messages = [{"role": "user", "content": "查询订单"}]
+    system = "Summarize the delivery status."
+    agent = SimpleNamespace(api_mode="chat_completions", provider="openai", model="test", tools=tools)
+    expected = estimate_tokens_rough(system) + estimate_messages_tokens_rough(messages) + estimate_tokens_rough(fields)
+
+    assert _preflight_request_tokens(agent, messages, system) == expected
+    assert not agent._request_pressure_anchored
+    with patch.object(metadata.json, "dumps", side_effect=AssertionError("re-serialized cached schema")):
+        assert metadata._estimate_tools_tokens_rough(tools) == estimate_tokens_rough(fields)
+
+
+def test_ascii_tool_schemas_round_once_across_fields_and_tools(monkeypatch):
+    from agent import model_metadata as metadata
+
+    monkeypatch.setattr(metadata, "_TOOLS_TOKENS_CACHE", {})
+    tools = [{"name": "a", "description": "hi"}, {"name": "b", "description": "ok"}]
+    assert metadata._estimate_tools_tokens_rough(tools) == (len("ahi{}bok{}") + 3) // 4
+
+
 def test_lone_surrogates_do_not_raise():
     # main's estimator was total (len/regex never raise); byte-counting must
     # stay total too — tool output routinely carries unpaired surrogates.

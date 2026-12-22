@@ -2263,23 +2263,23 @@ def _is_cjk_token_dense_char(ch: str) -> bool:
 
 
 def estimate_tokens_rough(text: str) -> int:
-    """Rough token estimate: CJK/Hangul/Kana codepoints ~1 token each; everything else ceil(UTF-8 bytes/4).
-    Ceiling keeps short texts from estimating 0. Runs on every preflight walk, so all-ASCII stays O(1).
+    """Count CJK/Hangul/Kana as one token each and round other UTF-8 bytes up in groups of four.
 
-    Byte-counting (not chars) is the corrective for non-CJK, non-ASCII text: Cyrillic/Greek/Arabic are 2
-    bytes/char so count ~chars/2, matching real BPE cost (~2-3 chars/token) where chars/4 under-counted
-    ~2x and let sessions ride the provider ceiling below the compaction threshold. Calibrated vs
-    cl100k/o200k/Qwen2.5 (estimate/real): Russian 0.67->1.24, Arabic 0.53->0.96, Hindi 0.34->0.90,
-    Greek 0.37->0.68; accented Latin barely moves (French 1.02->1.03). errors="replace": lone surrogates
-    (routine in tool output; see message_sanitization) must not turn an estimate into a raise."""
+    Using bytes avoids undercounting Cyrillic, Greek and Arabic. Calibrated vs cl100k/o200k/Qwen2.5
+    (estimate/real): Russian 0.67->1.24, Arabic 0.53->0.96, Hindi 0.34->0.90, Greek 0.37->0.68,
+    French 1.02->1.03. Replace lone surrogates so malformed tool output cannot raise here."""
     if not text:
         return 0
-    text = str(text)
+    return (_rough_text_units(str(text)) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def _rough_text_units(text: str) -> int:
+    """Unrounded text weight so a multi-field schema can round once without joining its strings."""
     if text.isascii():  # flag check on CPython; ASCII cannot contain token-dense CJK
-        return (len(text) + 3) // CHARS_PER_TOKEN
+        return len(text)
     stripped = _CJK_DENSE_RE.sub("", text)
     dense = len(text) - len(stripped)
-    return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
+    return dense * CHARS_PER_TOKEN + len(stripped.encode("utf-8", "replace"))
 
 
 def estimate_messages_tokens_rough(messages: list[dict[str, Any]], *, charge_stale_thinking: bool = True) -> int:
@@ -2474,20 +2474,20 @@ def _estimate_tools_tokens_rough(tools: list[dict[str, Any]]) -> int:
     cached = _TOOLS_TOKENS_CACHE.get(key)
     if cached is not None and cached[:3] == signature:
         return cached[3]
-    # Sum the major schema fields (descriptions + parameters dominate).
-    total_chars = 0
+    units = 0
     for tool in tools:
         if not isinstance(tool, dict):
             continue
         fn = tool.get("function")
         src = fn if isinstance(fn, dict) else tool
         params = src.get("parameters") or {}
-        total_chars += sum(len(v) for v in (src.get("name") or "", src.get("description") or "") if isinstance(v, str))
+        units += sum(_rough_text_units(v) for v in (src.get("name"), src.get("description")) if isinstance(v, str))
         try:  # JSON is closer to wire size than repr()
-            total_chars += len(json.dumps(params, ensure_ascii=False, separators=(",", ":")))
+            encoded = json.dumps(params, ensure_ascii=False, separators=(",", ":"))
         except Exception:
-            total_chars += len(str(params))
-    tokens = (total_chars + 3) // 4
+            encoded = str(params)
+        units += _rough_text_units(encoded)
+    tokens = (units + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
     if len(_TOOLS_TOKENS_CACHE) >= _TOOLS_TOKENS_CACHE_MAX:
         _TOOLS_TOKENS_CACHE.pop(next(iter(_TOOLS_TOKENS_CACHE)), None)
     _TOOLS_TOKENS_CACHE[key] = (*signature, tokens)

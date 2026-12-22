@@ -5,11 +5,13 @@ the ``-v`` specs of the ``docker run`` argv it produced.
 """
 import logging
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from hermes_constants import pin_process_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from terminal_backends import docker as docker_env
+from tests.terminal_backends._mount_paths import link_directory
 from tools import terminal_tool
 from tools.terminal_tool_result import finalize_foreground_result
 
@@ -191,8 +193,8 @@ def linked_profile(tmp_path, monkeypatch):
     for path in (root / "profiles", srv / "work-home" / "workspace", srv / "memory-store", srv / "other"):
         path.mkdir(parents=True)
     (srv / "work-home" / "config.yaml").write_text("marker: true\n")
-    (root / "profiles" / "work").symlink_to(srv / "work-home", target_is_directory=True)
-    (root / "memories").symlink_to(srv / "memory-store", target_is_directory=True)
+    link_directory(root / "profiles" / "work", srv / "work-home")
+    link_directory(root / "memories", srv / "memory-store")
     _point_home(monkeypatch, home)
     monkeypatch.setenv("HERMES_HOME", str(root))
     return {"root": root, "srv": srv}
@@ -207,7 +209,7 @@ def linked_profile(tmp_path, monkeypatch):
     ("{srv}/other", True),  # unrelated, next to the link target
 ])
 def test_a_profile_linked_outside_the_root_is_still_a_profile_home(docker_run_argv, linked_profile, spelled, bound):
-    source = spelled.format(**linked_profile)
+    source = str(Path(spelled.format(**linked_profile)))
 
     env, argv = docker_run_argv(source)
 
@@ -217,7 +219,7 @@ def test_a_profile_linked_outside_the_root_is_still_a_profile_home(docker_run_ar
 
 def test_symlink_to_the_home_is_not_bound(docker_run_argv, layout):
     link = layout["tmp"] / "link-to-home"
-    link.symlink_to(layout["home"], target_is_directory=True)
+    link_directory(link, layout["home"])
 
     env, argv = docker_run_argv(link)
 
@@ -282,7 +284,7 @@ def service(tmp_path, monkeypatch):
     home, service = tmp_path / "home", tmp_path / "srv" / "hermes"
     for path in (home, service / "sessions", service / "workspace" / "app", service.with_name("hermes2")):
         path.mkdir(parents=True)
-    service.with_name("alias").symlink_to(service, target_is_directory=True)
+    link_directory(service.with_name("alias"), service)
     _point_home(monkeypatch, home)
     monkeypatch.setenv("HERMES_HOME", str(service))
     return service
@@ -401,11 +403,14 @@ def test_containment_is_judged_on_the_resolved_path(docker_run_argv, live_env_re
     path = candidate.format(srv=service.parent)
     terminal_tool.record_session_cwd("svc-session", path)
 
-    assert (terminal_tool._sanitize_cwd_for_live_env(env, path) is None) is dropped
+    assert terminal_tool._under_refused_host_cwd(path, env) is dropped
+    # A sibling is outside the refused tree, but a drive path still cannot be a Linux cwd.
+    unusable = dropped or bool(Path(path).drive)
+    assert (terminal_tool._sanitize_cwd_for_live_env(env, path) is None) is unusable
     resolved = terminal_tool._resolve_command_cwd(
         workdir=None, default_cwd="/workspace", session_key="svc-session", env_type="docker",
         mounted_host=str(service), env=env)
-    assert resolved == ("/workspace" if dropped else path)
+    assert resolved == ("/workspace" if unusable else path)
 
 
 def test_a_prefix_named_volume_does_not_count_as_the_workspace_mount(docker_run_argv, service, tmp_path):

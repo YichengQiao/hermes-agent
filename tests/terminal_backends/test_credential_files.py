@@ -18,6 +18,7 @@ from terminal_backends.credential_files import (
     register_credential_file,
     register_credential_files,
 )
+from tests.terminal_backends._mount_paths import link_directory
 
 
 @pytest.fixture(autouse=True)
@@ -559,7 +560,7 @@ class TestToAgentVisiblePathPerBackend:
         real_home = tmp_path / "real-hermes"
         (real_home / "attachments").mkdir(parents=True)
         link_home = tmp_path / ".hermes"
-        link_home.symlink_to(real_home, target_is_directory=True)
+        link_directory(link_home, real_home)
         monkeypatch.setenv("HERMES_HOME", str(link_home))
         monkeypatch.setenv("TERMINAL_ENV", "docker")
         staged = link_home / "attachments" / "paste.txt"

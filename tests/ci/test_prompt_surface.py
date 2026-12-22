@@ -36,6 +36,38 @@ def _tree_differences(left: Path, right: Path) -> list[str]:
     return out
 
 
+@pytest.mark.parametrize("case", ["unmarked", "different_profile", "redirected_config"])
+def test_render_surface_refuses_a_caller_profile(tmp_path, monkeypatch, case):
+    from agent.runtime_scope import bind_profile_scope
+
+    home = tmp_path / "home"
+    profile = home / ".hermes" if case == "unmarked" else tmp_path / "profile"
+    profile.mkdir(parents=True)
+    config_file = profile / "config.yaml"
+    original = b"model:\n  default: keep-this-model\n  provider: openrouter\n"
+    config_file.write_bytes(original)
+    monkeypatch.delenv("_HERMES_PROMPT_SURFACE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes" if case == "redirected_config" else profile))
+    if case != "unmarked":
+        monkeypatch.setenv("_HERMES_PROMPT_SURFACE_HOME", str(home))
+
+    with bind_profile_scope(profile, hydrate_secrets=False):
+        with pytest.raises(RuntimeError, match="throwaway"):
+            prompt_surface._render_surface(home, "cli", prompt_surface.MODELS["claude"], False)
+    assert config_file.read_bytes() == original
+
+
+def test_render_child_refuses_unmarked_home_before_setup(tmp_path, monkeypatch):
+    monkeypatch.delenv("_HERMES_PROMPT_SURFACE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setattr(prompt_surface, "_pin_environment", lambda: pytest.fail("unexpected child setup"))
+    with pytest.raises(RuntimeError, match="throwaway"):
+        prompt_surface._render_child(tmp_path / "out")
+    assert not (tmp_path / "code").exists()
+
+
 def test_committed_prompt_surface_is_current(tmp_path):
     rendered = tmp_path / "prompt_surface"
     assert prompt_surface.render(rendered) == 0

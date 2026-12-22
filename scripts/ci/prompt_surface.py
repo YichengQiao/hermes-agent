@@ -152,8 +152,20 @@ def _enabled_toolsets(platform: str) -> list[str]:
     return sorted(_get_platform_tools(load_config(), platform))
 
 
+def _require_render_home(home: Path) -> None:
+    """Only render() supplies this marker, in the throwaway child's environment."""
+    if (os.environ.get("_HERMES_PROMPT_SURFACE_HOME") != str(home)
+            or os.environ.get("HOME") != str(home)
+            or os.environ.get("HERMES_HOME") != str(home / ".hermes")):
+        raise RuntimeError("Use 'prompt_surface.py render' to create a throwaway profile")
+
+
 def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[dict[str, str], dict]:
-    from hermes_cli.config import load_config, save_config
+    _require_render_home(home)
+    from hermes_cli.config import get_config_path, load_config, save_config
+    # A context-local profile can take precedence over HERMES_HOME.
+    if get_config_path().resolve() != home / ".hermes" / "config.yaml":
+        raise RuntimeError("Refusing to render outside the throwaway profile")
     from agent.system_prompt import build_system_prompt_parts
     from run_agent import AIAgent
 
@@ -173,7 +185,8 @@ def _render_surface(home: Path, platform: str, model: str, code: bool) -> tuple[
 
 
 def _render_child(out: Path) -> int:
-    home = Path(os.environ["HOME"]).resolve()
+    home = Path(os.environ.get("HOME", "")).resolve()
+    _require_render_home(home)
     (home / "plain").mkdir(parents=True, exist_ok=True)
     (home / "code").mkdir(parents=True, exist_ok=True)
     (home / "code" / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
@@ -233,6 +246,7 @@ def render(out: Path) -> int:
             "PATH": os.environ.get("PATH", ""), "HOME": str(home), "HERMES_HOME": str(home / ".hermes"),
             "TZ": "UTC", "LANG": "C.UTF-8", "PYTHONHASHSEED": "0", "PYTHONPATH": str(ROOT),
             "TMPDIR": tmp, "PYTHONDONTWRITEBYTECODE": "1",
+            "_HERMES_PROMPT_SURFACE_HOME": str(home),
             # Windows resolves ``Path.home()`` from USERPROFILE, never HOME.
             "USERPROFILE": str(home),
         }

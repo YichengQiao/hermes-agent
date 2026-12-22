@@ -10,6 +10,7 @@ import time
 from contextlib import suppress
 from unittest.mock import MagicMock, patch
 
+import psutil
 import pytest
 
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
@@ -32,6 +33,80 @@ def _paused_registry_calls():
     c = patch.object(ProcessRegistry, "_write_checkpoint", return_value=None).start()
     s = patch("terminal_backends.process_registry.save_completed_result").start()
     return t, c, s
+
+
+@pytest.mark.platforms("posix")
+def test_pid_reused_between_validation_and_tree_lookup(monkeypatch):
+    """A fresh lookup after checking the start time can bind the replacement."""
+    session = _live_session()
+    original = MagicMock(pid=session.pid)
+    replacement = MagicMock(pid=session.pid)
+    current = original
+
+    def read_start(pid):
+        nonlocal current
+        observed = current
+        current = replacement
+        return session.host_start_time if observed is original else session.host_start_time + 1
+
+    monkeypatch.setattr(ProcessRegistry, "_is_host_pid_alive", staticmethod(lambda pid: True))
+    monkeypatch.setattr(ProcessRegistry, "_safe_host_start_time", staticmethod(read_start))
+    monkeypatch.setattr(ProcessRegistry, "_daemon_term_grace_seconds", staticmethod(lambda: 0))
+    with patch("psutil.Process", side_effect=lambda pid: current):
+        ProcessRegistry._terminate_host_pid(session.pid, session.host_start_time)
+
+    replacement.terminate.assert_not_called()
+    replacement.children.assert_not_called()
+    replacement.kill.assert_not_called()
+
+
+@pytest.mark.platforms("posix")
+def test_failed_handle_lookup_does_not_signal_a_guarded_pid(monkeypatch):
+    session = _live_session()
+    monkeypatch.setattr(ProcessRegistry, "_host_pid_is_ours", classmethod(lambda cls, pid, start: True))
+    with patch("psutil.Process", side_effect=PermissionError), patch("os.kill") as signal_pid:
+        with pytest.raises(PermissionError):
+            ProcessRegistry._terminate_host_pid(session.pid, session.host_start_time)
+    signal_pid.assert_not_called()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("reader_finished", [False, True])
+@pytest.mark.parametrize("status", ["running", "denied", "gone", "zombie"])
+def test_known_child_after_root_exit(monkeypatch, reader_finished, status):
+    """A reader can observe root exit before the tree has been verified."""
+    registry = ProcessRegistry()
+    session = _live_session()
+    registry._running[session.id] = session
+    parent = MagicMock(pid=session.pid)
+    child = MagicMock(pid=session.pid + 1)
+    parent.children.return_value = [child]
+    child.is_running.return_value = status != "gone"
+    child.status.return_value = status
+    if status == "denied":
+        child.status.side_effect = psutil.AccessDenied(child.pid)
+
+    def exit_root():
+        session.process.poll.return_value = -15
+        if reader_finished:
+            registry._finish_exited(session, -15)
+
+    parent.terminate.side_effect = exit_root
+    monkeypatch.setattr(ProcessRegistry, "_host_pid_is_ours", classmethod(lambda cls, pid, start: True))
+    monkeypatch.setattr(ProcessRegistry, "_daemon_term_grace_seconds", staticmethod(lambda: 0))
+    monkeypatch.setattr(registry, "_detached_host_fate", lambda pid, start: "gone")
+    monkeypatch.setattr(registry, "_KILL_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+    with patch("psutil.Process", return_value=parent), patch("terminal_backends.process_registry.save_completed_result"):
+        result = registry.kill_process(session.id)
+
+    child.terminate.assert_called_once()
+    if status in ("gone", "zombie"):
+        assert result["status"] == "killed", result
+        return
+    assert result["status"] == "error", result
+    assert result["survivors"] == [child.pid]
+    assert session.completion_reason != "killed"
 
 
 def test_kill_with_surviving_root_keeps_session_running():
@@ -133,8 +208,6 @@ def test_kill_reaps_children_spawned_during_the_grace_window(tmp_path, monkeypat
     """The interactive ``bash -lic`` wrapper ignores SIGTERM and keeps running its script
     through the grace window. Children it starts after the kill began must die with it,
     not be reparented to init when the shell is finally SIGKILLed."""
-    import psutil
-
     def _alive(pid):
         try:
             return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE

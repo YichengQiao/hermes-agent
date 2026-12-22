@@ -272,7 +272,7 @@ def test_kill_with_a_failed_scope_stop_keeps_the_session_running(monkeypatch):
     session = _session("proc_scope_stuck", systemd_unit="hermes-worker-proc_scope_stuck.scope")
     registry._running[session.id] = session
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
-    monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
+    monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session, _descendants: [])
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
     monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
 
@@ -342,7 +342,7 @@ def _sandbox_session(registry, monkeypatch, env) -> ProcessSession:
     registry._running[session.id] = session
     monkeypatch.setattr(module.time, "sleep", lambda _s: None)
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
+    monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session, _descendants: [])
     return session
 
 

@@ -1665,32 +1665,25 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 self._completion_consumed.add(session.id)
             return result
         try:
-            early = self._signal_kill(session, consume_output)
-            if early is not None:
-                return early
+            outcome = self._signal_kill(session, consume_output)
+            if isinstance(outcome, dict):
+                return outcome
             # Additive to the PID kill: stopping the scope reaps double-forked
             # descendants reparented inside the cgroup.
             scope_stopped = self._stop_scope(session)
-            # Post-kill verification (#115490): the signals above can leave
-            # survivors (SIGTERM-ignoring daemons, scope escapees). A kill that
-            # leaves a live tree must not write a killed receipt or prune the
-            # session — the survivors would become unmanageable. Keep the
-            # session running so it stays listed and killable.
-            with session._lock:
-                signal_race_exited = session.exited
-            # A reader that finalised the session mid-signal already proved
-            # real exit; only a still-running session needs tree-death proof.
-            survivors = [] if signal_race_exited else self._post_kill_survivors(session)
+            # A reader may have recorded the root's exit while signalling.
+            # Never overwrite it with a killed receipt until the tree is gone.
+            survivors = self._post_kill_survivors(session, outcome or ())
             if survivors:
                 alive = ", ".join(map(str, survivors))
                 logger.warning(
-                    "Kill incomplete for %s: %d process(es) still alive (%s) — session kept running",
+                    "Kill incomplete for %s: %d process(es) still alive or unverified (%s)",
                     session.id, len(survivors), alive)
                 return {
                     "status": "error",
                     "error": (
-                        f"Kill incomplete: {len(survivors)} process(es) still alive "
-                        f"({alive}); session running"),
+                        f"Kill incomplete: {len(survivors)} process(es) still alive or unverified "
+                        f"({alive})"),
                     "session_id": session.id, "survivors": survivors,
                     "process_running": True}
             # Descendants outside the root's tree are visible only to the scope; a scope that did
@@ -1740,10 +1733,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session._scope_stop_pending = not stopped
         return stopped
 
-    def _signal_kill(self, session: ProcessSession, consume_output: bool) -> Optional[dict]:
+    def _signal_kill(self, session: ProcessSession, consume_output: bool) -> Optional[dict | list]:
         """Deliver the kill via PTY, local Popen tree, sandbox exec or recovered host
         PID. Returns a final result dict when the kill cannot proceed (recycled/dead
-        recovered PID, or no runtime handle), else None."""
+        recovered PID, or no runtime handle), else any descendant handles to verify."""
         if session._pty:
             try:
                 session._pty.terminate(force=True)
@@ -1753,7 +1746,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         elif session.process:
             # Tree kill: on Windows Popen.terminate() only kills the shell wrapper and
             # leaves Git Bash descendants behind.
-            self._terminate_host_pid(session.process.pid, session.host_start_time)
+            return self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
             session.env_ref.execute(f"kill -- -{session.pid} 2>/dev/null || kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
         elif session.detached and session.pid_scope == "host" and session.pid:
@@ -1779,7 +1772,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 return result
             # Identity was just proven above. Re-passing the start time would make
             # an unreadable probe refuse the kill and leave the re-adopted child running.
-            self._terminate_host_pid(session.pid)
+            return self._terminate_host_pid(session.pid)
         else:
             return {
                 # Reject non-positive timeouts — the schema declares minimum=1, but not every caller

@@ -6,7 +6,9 @@ import signal
 import subprocess
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Sequence
+
+import psutil
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -21,17 +23,19 @@ class ProcessTerminationMixin:
     ``_detached_host_fate`` and ``_daemon_term_grace_seconds``. See ProcessRegistry."""
 
     @staticmethod
-    def _proc_alive(proc) -> bool:
+    def _proc_alive(proc, *, if_unknown: bool = False) -> bool:
         """True if a psutil.Process is running and not a zombie (already dead, just unreaped)."""
         try:
-            import psutil
             return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-        except Exception:
+        except psutil.NoSuchProcess:
             return False
+        except Exception:
+            # Never escalate on a failed probe, or certify death from one.
+            return if_unknown
 
     @classmethod
-    def _terminate_host_pid(cls, pid: int, expected_start: Optional[int] = None) -> None:
-        """Terminate a host-visible PID and its descendants.
+    def _terminate_host_pid(cls, pid: int, expected_start: Optional[int] = None) -> Optional[list[psutil.Process]]:
+        """Terminate a host-visible PID and return POSIX descendant handles for verification.
         ``expected_start`` (kernel start time at spawn) is re-validated first: a mismatch
         or dead PID means the number was recycled onto a stranger and we refuse to touch
         it — a leaked orphan beats tree-killing someone's browser. POSIX: snapshot descendants,
@@ -42,15 +46,29 @@ class ProcessTerminationMixin:
         is the fallback."""
         from terminal_backends.process_registry import _IS_WINDOWS
 
+        def _sigterm_quietly():
+            with suppress(OSError, ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGTERM)
+
+        # Bind before validating. A fresh Process(pid) after the check could
+        # point at a replacement and give psutil the wrong identity to guard.
+        if not _IS_WINDOWS:
+            try:
+                parent = psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                return
+            except OSError:
+                if expected_start is not None:
+                    raise  # A bare PID signal would lose the identity check.
+                _sigterm_quietly()
+                return
+
         if expected_start is not None and not cls._host_pid_is_ours(pid, expected_start):
             logger.warning(
                 "Refusing to terminate host pid %d: start-time mismatch — "
                 "PID was recycled onto an unrelated process.", pid)
             return
 
-        def _sigterm_quietly():
-            with suppress(OSError, ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGTERM)
         if _IS_WINDOWS:
             try:
                 subprocess.run(
@@ -60,15 +78,7 @@ class ProcessTerminationMixin:
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 _sigterm_quietly()
             return
-        import psutil
         gone = (psutil.NoSuchProcess, psutil.AccessDenied, OSError)
-        try:
-            parent = psutil.Process(pid)
-        except psutil.NoSuchProcess:
-            return
-        except (OSError, PermissionError):
-            _sigterm_quietly()
-            return
         # Snapshot before signalling: once the parent exits, psutil can no longer
         # reliably find children that it failed to reap.
         try:
@@ -113,7 +123,7 @@ class ProcessTerminationMixin:
         # parent/child tree, leaving survivors un-killed. Re-probing every target is
         # deterministic.
         if grace <= 0:
-            return
+            return descendants
         _wait_for_exit(targets)
         # A parent that ignored SIGTERM (the interactive ``bash -lic`` wrapper does) keeps
         # running its script through both grace windows and can spawn children the first
@@ -122,18 +132,20 @@ class ProcessTerminationMixin:
         with suppress(gone):
             if cls._proc_alive(parent):
                 known = {proc.pid for proc in targets}
-                targets.extend(p for p in parent.children(recursive=True) if p.pid not in known)
+                late = [p for p in parent.children(recursive=True) if p.pid not in known]
+                descendants.extend(late)
+                targets.extend(late)
         for proc in targets:
             with suppress(gone):
                 if cls._proc_alive(proc):
                     proc.kill()  # SIGKILL on POSIX
                     logger.info("Escalated to SIGKILL for pid %d (ignored SIGTERM within %.1fs grace)", proc.pid, grace)
+        return descendants
 
     @staticmethod
     def _live_descendants(pid: int) -> list[int]:
         """PIDs of living non-zombie descendants of host PID ``pid`` (best-effort)."""
         try:
-            import psutil
             children = psutil.Process(pid).children(recursive=True)
         except Exception:
             logger.debug("Could not list descendants of pid %s", pid, exc_info=True)
@@ -146,7 +158,9 @@ class ProcessTerminationMixin:
     # escalated kill as incomplete.
     _KILL_SETTLE_SECONDS = 1.0
 
-    def _post_kill_survivors(self, session: "ProcessSession") -> list[int]:
+    def _post_kill_survivors(
+        self, session: "ProcessSession", descendants: Sequence[psutil.Process] = (),
+    ) -> list[int]:
         """Host PIDs still alive once the kill signals have had time to land (#115490).
 
         Fail-closed: anything unverifiable counts as a survivor, so a kill
@@ -155,7 +169,14 @@ class ProcessTerminationMixin:
         design — they return no survivors, preserving existing behavior."""
         deadline = time.monotonic() + self._KILL_SETTLE_SECONDS
         while True:
-            survivors = self._probe_survivors(session)
+            # A reader can prove the root exited, but reparented children
+            # are only visible through the original identity-checked handles.
+            with session._lock:
+                root_exited = session.exited
+            survivors = [] if root_exited else self._probe_survivors(session)
+            for child in descendants:
+                if child.pid not in survivors and self._proc_alive(child, if_unknown=True):
+                    survivors.append(child.pid)
             if not survivors or time.monotonic() >= deadline:
                 return survivors
             time.sleep(0.05)
@@ -185,7 +206,4 @@ class ProcessTerminationMixin:
                 survivors.extend(
                     pid for pid in self._live_descendants(session.pid)
                     if pid not in survivors)
-            # A dead/recycled root has no PID-scope descendants left to find:
-            # reparented orphans are outside PID scope (systemd scope stop,
-            # issued before this check, covers the cgroup case).
         return [pid for pid in survivors if pid]

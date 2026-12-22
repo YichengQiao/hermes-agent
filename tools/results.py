@@ -647,20 +647,30 @@ def _readback_archive_path(tool_name: str, tool_args: str) -> str | None:
     return f"{PurePath(display_hermes_home()).as_posix()}/{PRUNED_SUBDIR}/{candidate.name}"
 
 
-def _calls_for_rows(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
+def tool_call_field(obj: Any, key: str, default: Any = "") -> Any:
+    """Field of a dict- or object-shaped tool call (or its ``function`` sub-object)."""
+    return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def tool_call_name_and_args(tool_call: Any) -> tuple[str, str]:
+    """Return a best-effort ``(name, arguments)`` pair for dict/object tool calls."""
+    fn = tool_call_field(tool_call, "function") or {}
+    return str(tool_call_field(fn, "name") or "unknown"), str(tool_call_field(fn, "arguments") or "")
+
+
+def calls_for_rows(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     """``(tool_name, raw_arguments)`` of the call each row answers, by row index: the nearest PRECEDING assistant
     call with that id. A resumed history can repeat an id, and a whole-transcript map would hand an older result a
     later call's arguments (a later archive read-back would then skip saving that result's own original)."""
-    from agent.context_compressor import _tc_get
-
     seen: dict[str, tuple[str, str]] = {}
     out: list[tuple[str, str]] = []
     for msg in messages:
-        out.append(seen.get(str(msg.get("tool_call_id") or ""), ("unknown", "")) if isinstance(msg, dict) else ("unknown", ""))
+        call_id = str(msg.get("tool_call_id") or "") if isinstance(msg, dict) else ""
+        out.append(seen.get(call_id, ("unknown", "")))
         if isinstance(msg, dict) and msg.get("role") == "assistant":
             for tc in msg.get("tool_calls") or []:
-                fn = _tc_get(tc, "function", {})
-                seen[_tc_get(tc, "id") or ""] = (_tc_get(fn, "name", "unknown"), _tc_get(fn, "arguments"))
+                if key := tool_call_field(tc, "id"):
+                    seen[str(key)] = tool_call_name_and_args(tc)
     return out
 
 
@@ -673,7 +683,7 @@ def archive_pruned_originals(
     so the caller re-checks its reclaim gate and never commits a stub without a file behind it. A row
     that already names its archive is left as the prune made it: its original is on disk.
     """
-    call_at = _calls_for_rows(messages)
+    call_at = calls_for_rows(messages)
     rows, written, reverted = list(pruned), [], 0
     for i, (original, replacement) in enumerate(zip(messages, pruned)):
         if (not isinstance(original, dict) or original.get("role") != "tool"

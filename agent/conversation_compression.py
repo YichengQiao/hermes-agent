@@ -2113,42 +2113,43 @@ def _is_real_user_message(message: Any) -> bool:
     return not ContextCompressor._is_synthetic_compression_user_turn(message)
 
 
-_STEER_FALLBACK_OPEN = "[OUT-OF-BAND USER MESSAGE"
-_STEER_FALLBACK_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
+_LEGACY_STEER_OPEN = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered mid-turn; not tool output]"
 
 
-def _steer_markers() -> tuple[str, str]:
-    """``(open, close)`` steer markers from prompt_builder, or the stable fallback literals."""
-    try:
-        from agent.prompt_builder import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
-        return STEER_MARKER_OPEN, STEER_MARKER_CLOSE
-    except Exception:
-        return _STEER_FALLBACK_OPEN, _STEER_FALLBACK_CLOSE
+def _legacy_tool_steer(message: Any) -> Optional[str]:
+    """Read only the two shapes the old steer writer appended to a tool result.
 
-
-def _message_contains_busy_steer(message: Any) -> bool:
-    """Return whether *message* carries a busy-steer marker.
-    Steer follow-ups are now their own ``role=user`` rows (caught by ``_is_real_user_message``); in
-    transcripts persisted before that they ride inside ``role=tool`` results, so those still count."""
-    text = _message_text(message)
-    if not text:
-        return False
-    open_marker, close_marker = _steer_markers()
-    return open_marker in text and close_marker in text
-
-
-def _extract_steer_text_from_message(message: Any) -> Optional[str]:
-    """Extract the inner user text from a steer marker, or None."""
-    from session_rules.turns import steer_marker_text
-    return steer_marker_text(_message_text(message))
+    Current steers have their own user rows. The display parser also finds markers inside
+    quoted history, which must neither replace a request nor suppress its restoration.
+    """
+    if not isinstance(message, dict) or message.get("role") != "tool":
+        return None
+    from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
+    content = message.get("content")
+    if isinstance(content, str):
+        # The writer appended a fresh paragraph after the output, even for an empty result.
+        if not content.endswith(STEER_MARKER_CLOSE):
+            return None
+        start = max(content.rfind("\n\n" + opening + "\n") for opening in (STEER_MARKER_OPEN, _LEGACY_STEER_OPEN))
+        if start < 0:
+            return None
+        frame = content[start + 2:]
+    elif isinstance(content, list) and content:
+        last = content[-1]
+        frame = last.get("text") if isinstance(last, dict) and last.get("type") == "text" else None
+    else:
+        return None
+    if not isinstance(frame, str):
+        return None
+    header, _, body = frame.partition("\n")
+    if header not in (STEER_MARKER_OPEN, _LEGACY_STEER_OPEN):
+        return None
+    text, close, suffix = body.partition("\n" + STEER_MARKER_CLOSE)
+    return (text.strip() or None) if close and not suffix else None
 
 
 def _compressed_has_busy_steer(messages: list) -> bool:
-    """Whether *messages* already carries a steer marker in a ``role=tool`` row.
-    Only tool rows count, so a summary merely quoting the marker text is not mistaken for live intent."""
-    return any(
-        isinstance(msg, dict) and msg.get("role") == "tool" and _message_contains_busy_steer(msg) for msg in messages
-    )
+    return any(_legacy_tool_steer(msg) for msg in messages)
 
 
 def _replace_message_content(message: dict, content: Any) -> None:
@@ -2272,9 +2273,7 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     for message in reversed(original_messages):
         if _is_real_user_message(message):
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
-        if not isinstance(message, dict) or message.get("role") != "tool":
-            continue
-        steer_text = _extract_steer_text_from_message(message)
+        steer_text = _legacy_tool_steer(message)
         if steer_text:
             return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text})
     from agent.conversation_compression_reply_anchor import _continuation_marker_outcome

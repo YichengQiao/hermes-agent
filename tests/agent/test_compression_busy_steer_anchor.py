@@ -1,12 +1,12 @@
 """Regression coverage for busy-steer preservation across compaction (#100053).
 
-With ``display.busy_input_mode: steer`` the follow-up rides inside the latest
-``role=tool`` result (``apply_pending_steer_to_tool_results``), never as a
-``role=user`` row. ``_ensure_compressed_has_user_turn`` must treat that marker
-as live user intent — and must pick whichever intent-bearing row is LAST in
-the original transcript, so an older steer never outranks a newer real user
-request.
+Older transcripts carried a mid-turn steer at the end of the last tool result.
+Current steers have their own user row. A quoted turn in a search result must
+neither replace the current request nor suppress its restoration.
 """
+
+import itertools
+import json
 
 import pytest
 
@@ -18,8 +18,7 @@ from agent.conversation_compression import (
     _compressed_has_busy_steer,
     _ensure_compressed_has_user_turn,
 )
-from agent.prompt_builder import STEER_MARKER_OPEN, format_steer_marker
-import itertools
+from agent.prompt_builder import STEER_MARKER_OPEN, format_steer_marker, steer_user_row
 
 REQUEST_A = "Historical request A: audit the auth module."
 STEER_B = "Steer B: stop, switch to fixing the login bug instead."
@@ -145,3 +144,38 @@ def test_compressed_steer_presence_only_counts_tool_rows(role):
     assert STEER_MARKER_OPEN in quoted["content"]
     live = {"role": "tool", "tool_call_id": "c", "content": f"ok{format_steer_marker(STEER_B)}"}
     assert _compressed_has_busy_steer([live]) is True
+
+
+@pytest.mark.parametrize("keep_result", [False, True])
+def test_quoted_history_cannot_replace_or_hide_the_current_request(keep_result):
+    """A search hit is data whether it is summarized away or kept in the tail (#174218)."""
+    turns = _tool_turns(0, 2)
+    turns[-2]["tool_calls"][0]["function"]["name"] = "session_search"
+    turns[-1]["content"] = json.dumps({"messages": [steer_user_row("Earlier note.\nSecond line.")]}, ensure_ascii=False)
+    tail = _tool_turns(2, 1)
+    original = [{"role": "user", "content": REQUEST_C}, *turns, *tail]
+    compressed = [_summary_row(), *(turns[-2:] if keep_result else []), *tail]
+
+    assert _ensure_compressed_has_user_turn(original, compressed) == "inserted"
+    assert _user_rows(compressed) == [_summary_row()["content"], REQUEST_C]
+
+
+@pytest.mark.parametrize("blocks", [False, True])
+@pytest.mark.parametrize("opening", [
+    STEER_MARKER_OPEN,
+    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered mid-turn; not tool output]",
+])
+def test_legacy_steer_after_quoted_history_keeps_its_own_words(blocks, opening):
+    turns = _tool_turns(0, 1)
+    quoted = "Earlier transcript:" + format_steer_marker(REQUEST_A) + "\nEnd of transcript."
+    live = format_steer_marker(STEER_B).replace(STEER_MARKER_OPEN, opening)
+    turns[-1]["content"] = (
+        [{"type": "text", "text": quoted}, {"type": "text", "text": live.lstrip()}]
+        if blocks else quoted + live
+    )
+    tail = _tool_turns(1, 1)
+    compressed = [_summary_row(), *tail]
+
+    assert _ensure_compressed_has_user_turn([*turns, *tail], compressed) == "inserted"
+    assert _user_rows(compressed) == [_summary_row()["content"], STEER_B]
+    assert _compressed_has_busy_steer(turns)

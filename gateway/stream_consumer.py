@@ -806,8 +806,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Adopt the authoritative final (see finish()) as the finalize content — only if this
         consumer streamed something (a no-stream turn keeps the gateway's final-send
         ownership).  Split delivery: wholesale adoption would repeat sealed heads, refusing
-        makes the gateway resend the ENTIRE body — so append only the suffix when the final
-        strictly prefix-extends the ledger."""
+        makes the gateway resend the ENTIRE body — so append only the missing suffix
+        when the final extends the streamed body."""
         if self._ceiling_adopt_final(final_raw) or not (self._accumulated or self._message_id or self._last_sent_text):
             return
         if self._adopt_recovered_reply(final_raw):
@@ -819,8 +819,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 self._stream_ledger = final_raw
             return
         ledger = self._stream_ledger
-        if ledger and final_raw.startswith(ledger) and len(final_raw) > len(ledger):
+        if ledger and final_raw.startswith(ledger):
             self._accumulated += final_raw[len(ledger):]
+            self._stream_ledger = final_raw
+        elif (body := ledger.strip()) and final_raw.startswith(body + "\n"):
+            # Partial stream recovery strips the answer before appending an explanation.
+            # Keep the sealed heads. Only the live tail needs the new separator and footer.
+            self._accumulated = self._accumulated.rstrip() + final_raw[len(body):]
             self._stream_ledger = final_raw
 
     async def _eager_reopen_seed(self) -> None:

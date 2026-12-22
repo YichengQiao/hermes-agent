@@ -4,11 +4,11 @@ round 2, finding 3).
 
 The _FINAL_TEXT adoption guard refuses wholesale adoption on split
 turns — correct (#78541: sealed heads would repeat inside the tail) but
-previously absolute: a post-split verifier footer never entered the
+previously absolute: a post-split recovery explanation never entered the
 ledger, delivered_final_matches() reported a mismatch, and the gateway
-resent the ENTIRE body+footer after the split chunks. Now the strictly
-prefix-extending case appends only the missing suffix to the live tail
-and the ledger; non-prefix rewrites keep the full-resend fallback.
+resent the ENTIRE body+footer after the split chunks. Now the
+prefix check allows the agent to strip the body before adding a footer
+on a new line. Rewrites keep the full-resend fallback.
 """
 
 import asyncio
@@ -16,6 +16,7 @@ import asyncio
 import pytest
 
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from tests.waiting import async_wait_until
 
 
 def _make_adapter():
@@ -42,7 +43,7 @@ def _make_adapter():
 
 
 BODY = "the split answer body"
-FOOTER = "\n\n⚠️ File-mutation verifier: 1 file(s) were NOT modified this turn."
+FOOTER = "\n\nNo reply: the stream ended before the response was complete."
 
 
 def _consumer(adapter):
@@ -53,49 +54,43 @@ def _consumer(adapter):
     return GatewayStreamConsumer(adapter, "D1", cfg)
 
 
+LONG_BODY = "Opening paragraph.\n" + "".join(f"Line {i}: enough text to split.\n" for i in range(160)) + "Last line."
+
+
+async def _finish_split(streamed, final):
+    adapter = _make_adapter()
+    sc = _consumer(adapter)
+    task = asyncio.create_task(sc.run())
+    sc.on_delta(streamed)
+    try:
+        await async_wait_until(lambda: len(adapter.send_calls) >= 2, what="split reply on screen")
+    finally:
+        sc.finish(final)
+        await asyncio.wait_for(task, timeout=5)
+    return adapter, sc
+
+
 class TestSplitSuffixReconcile:
     @pytest.mark.asyncio
-    async def test_prefix_extending_final_delivers_only_suffix(self):
-        adapter = _make_adapter()
-        sc = _consumer(adapter)
-        task = asyncio.create_task(sc.run())
-        sc.on_delta(BODY)
-        await asyncio.sleep(0.06)
-        # Simulate an overflow-adopted split mid-turn: heads sealed, the
-        # ledger holds full text, _accumulated holds the tail only.
-        sc._turn_split_delivery = True
-        sc.finish(BODY + FOOTER)
-        await task
-        # The recorded payload reconciles with the authoritative final —
-        # the gateway will NOT resend the body+footer.
-        assert sc.delivered_final_matches(BODY + FOOTER) is True
-        # And the footer actually reached the platform (rode the final
-        # edit/send), rather than reconciling vacuously.
-        all_payloads = adapter.send_calls + [
-            e["content"] for e in adapter.edit_calls
-        ]
-        assert any(FOOTER.strip() in p for p in all_payloads)
-        # The body was NOT re-delivered whole after the split: no payload
-        # equals the full body+footer via a fresh send while heads were
-        # already on screen — the suffix rode the existing tail.
-        assert all(
-            p.startswith(BODY) or FOOTER.strip() in p for p in all_payloads
-        )
+    @pytest.mark.parametrize("leading,trailing", [("", ""), ("\n\n", ""), ("", "  \n"), ("\n", "\n\n\n")])
+    async def test_prefix_extending_final_delivers_only_suffix(self, leading, trailing):
+        """Partial stream recovery strips the answer before appending its explanation."""
+        final = LONG_BODY + FOOTER
+        adapter, sc = await _finish_split(leading + LONG_BODY + trailing, final)
+
+        assert sc.delivered_final_matches(final) is True
+        payloads = adapter.send_calls + [edit["content"] for edit in adapter.edit_calls]
+        assert sum("Opening paragraph." in text for text in payloads) == 1
+        [with_footer] = [text for text in payloads if FOOTER.strip() in text]
+        assert with_footer.endswith("Last line." + FOOTER)
 
     @pytest.mark.asyncio
     async def test_non_prefix_rewrite_keeps_mismatch(self):
-        """A rewritten final (not a prefix extension) must still report a
-        mismatch so the gateway's full resend delivers the true final."""
-        adapter = _make_adapter()
-        sc = _consumer(adapter)
-        task = asyncio.create_task(sc.run())
-        sc.on_delta(BODY)
-        await asyncio.sleep(0.06)
-        sc._turn_split_delivery = True
-        rewritten = "a completely different final answer"
-        sc.finish(rewritten)
-        await task
+        """Even a whitespace edit inside the sealed head requires a corrective send."""
+        rewritten = LONG_BODY.replace("Opening paragraph.", "Opening  paragraph.") + FOOTER
+        adapter, sc = await _finish_split("\n" + LONG_BODY + "  ", rewritten)
         assert sc.delivered_final_matches(rewritten) is False
+        assert all(FOOTER.strip() not in edit["content"] for edit in adapter.edit_calls)
 
     @pytest.mark.asyncio
     async def test_unsplit_turn_adoption_unchanged(self):
@@ -103,7 +98,7 @@ class TestSplitSuffixReconcile:
         sc = _consumer(adapter)
         task = asyncio.create_task(sc.run())
         sc.on_delta(BODY)
-        await asyncio.sleep(0.06)
+        await async_wait_until(lambda: adapter.send_calls, what="preview on screen")
         sc.finish(BODY + FOOTER)
         await task
         assert sc.delivered_final_matches(BODY + FOOTER) is True

@@ -79,12 +79,21 @@ def route_change_offload(
         return RouteOffloadVerdict("fallthrough", messages)
     agent._route_offload_checked = seen
     from agent import turn_context as _tc
+    from agent.interrupt_control import detach_undispatched_steer_rows, reattach_undispatched_steer_rows
     from agent.turn_preflight import _proactive_tool_result_prune
 
     tokens = _tc._preflight_request_tokens(agent, messages, active_system_prompt or "")
-    pruned = _proactive_tool_result_prune(agent, agent.context_compressor, messages, tokens,
-                                          turn_start=current_turn_user_idx, effective_task_id=effective_task_id)
-    return RouteOffloadVerdict("fallthrough", pruned)
+    # turn_start protects the current turn from shortening, but a full rewrite still
+    # persists every row it sees. An unsent correction must remain eligible for take-back.
+    detached = detach_undispatched_steer_rows(agent, messages)
+    try:
+        messages = _proactive_tool_result_prune(
+            agent, agent.context_compressor, messages, tokens,
+            turn_start=current_turn_user_idx, effective_task_id=effective_task_id,
+        )
+    finally:
+        reattach_undispatched_steer_rows(messages, detached)
+    return RouteOffloadVerdict("fallthrough", messages)
 
 
 def offload_cold_history(agent: Any, messages: list[dict[str, Any]], task_id: Any = None) -> list[dict[str, Any]]:

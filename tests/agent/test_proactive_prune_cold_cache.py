@@ -280,6 +280,52 @@ def _bound(db, sid="s1"):
     return c
 
 
+@pytest.mark.parametrize("dispatch", [False, True])
+def test_route_change_prune_keeps_a_ticketed_steer_pending_until_dispatch(tmp_path, monkeypatch, dispatch):
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.interrupt_control import (
+        InterruptControlMixin, note_model_dispatch, reconcile_steer_tickets, take_back_undispatched_steers,
+    )
+    from agent.turn_proactive_prune import route_change_offload
+    from agent.voice_turn_route import spoken_steer_row
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "s1", "cli", model="test")
+        seed_messages(db, "s1", {"role": "user", "content": "inspect reports"}, *_small_batch()[1:])
+        saved = conversation(db, "s1", _WITH_ROW_IDS)
+        for row in saved:
+            row[_DB_PERSISTED_MARKER] = True
+
+        agent = InterruptControlMixin()
+        agent.context_compressor = _bound(db)
+        agent.session_id = "s1"
+        agent.compression_enabled = True
+        _clock_agent(agent, estimated_until=9e18)
+        agent.model = "fallback"
+        agent.steer("exclude pending reports", ticket="q1")
+        steer = spoken_steer_row(agent, agent._drain_pending_steer())
+        # An unwritten prefix before durable rows requires a full rewrite, not an in-place update.
+        messages = [{"role": "system", "content": "sys"}, *saved, {"role": "user", "content": "show totals"}, steer]
+        with patch("agent.turn_context._preflight_request_tokens", return_value=100_000):
+            out = route_change_offload(
+                agent, messages=messages, current_turn_user_idx=len(messages) - 2,
+                active_system_prompt="sys", effective_task_id="t",
+            )
+        assert out.messages is not messages
+        assert out.messages[-1] is steer
+        stored = conversation(db, "s1", _WITH_ROW_IDS)
+        assert stored[-1]["content"] == "show totals"
+        assert all("exclude pending reports" not in (row.get("content") or "") for row in stored)
+        assert reconcile_steer_tickets(agent) == {"q1": "pending"}
+
+        if dispatch:
+            note_model_dispatch(agent)
+        assert take_back_undispatched_steers(agent, out.messages) == (0 if dispatch else 1)
+        assert agent.withdraw_steer("q1") is not dispatch
+        assert sum(row is steer for row in out.messages) == int(dispatch)
+
+
 def test_engine_refuses_a_store_without_a_session_row():
     """Engine invariant (not only the call site): a store with no bound row cannot archive the originals."""
     c = _bound(MagicMock(), sid="")

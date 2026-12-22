@@ -1103,17 +1103,58 @@ test('reviewList reports an untracked directory without recursively listing its 
   )
 })
 
-test('reviewList caps the file payload returned to the renderer', async () => {
+function makeFullReviewRepo() {
   const dir = makeRepo()
+  git(dir, 'config', 'status.showUntrackedFiles', 'no')
 
-  for (let i = 0; i < REVIEW_FILE_CAP + 10; i++) {
-    fs.writeFileSync(path.join(dir, `untracked-${String(i).padStart(4, '0')}.txt`), 'generated\n')
+  for (let i = 0; i < REVIEW_FILE_CAP; i++) {
+    fs.writeFileSync(path.join(dir, `untracked-${String(i).padStart(4, '0')}.txt`), 'generated')
   }
+
+  return dir
+}
+
+test('a capped Review cannot silently stage, commit or discard an unseen change', async () => {
+  const dir = makeFullReviewRepo()
+  const unseen = 'zzz-last.txt'
+  fs.writeFileSync(path.join(dir, unseen), 'keep me\n')
 
   const result = await reviewList(dir, 'uncommitted', null, 'git')
 
   assert.equal(result.files.length, REVIEW_FILE_CAP)
-})
+  assert.ok(!result.files.some(file => file.path === unseen))
+
+  const head = git(dir, 'rev-parse', 'HEAD')
+  const limit = /Review only shows/
+
+  await assert.rejects(reviewStage(dir, null, 'git'), limit)
+  await assert.rejects(reviewCommit(dir, 'implicit stage all', false, 'git'), limit)
+  await assert.rejects(reviewRevert(dir, null, 'git'), limit)
+  assert.equal(git(dir, 'rev-parse', 'HEAD'), head)
+  assert.equal(git(dir, 'diff', '--cached', '--name-only'), '')
+  assert.equal(fs.readFileSync(path.join(dir, unseen), 'utf8'), 'keep me\n')
+
+  // A visible selection can still be staged and committed on its own.
+  const selected = result.files[0].path
+  await reviewStage(dir, selected, 'git')
+  await reviewCommit(dir, 'just the selected file', false, 'git')
+  assert.equal(git(dir, 'show', '--format=', '--name-only', 'HEAD').trim(), selected)
+
+  // Exactly the cap is a complete list.
+  await reviewStage(dir, null, 'git')
+  assert.equal(git(dir, 'diff', '--cached', '--name-only').trim().split('\n').length, REVIEW_FILE_CAP)
+}, 30_000)
+
+test('a staged change beyond the Review cap cannot be committed or unstaged in bulk', async () => {
+  const dir = makeFullReviewRepo()
+  fs.writeFileSync(path.join(dir, 'zzz-last.txt'), 'keep staged\n')
+  git(dir, 'add', '-A')
+
+  const before = git(dir, 'write-tree')
+  await assert.rejects(reviewCommit(dir, 'all staged', false, 'git'), /Review only shows/)
+  await assert.rejects(reviewUnstage(dir, null, 'git'), /Review only shows/)
+  assert.equal(git(dir, 'write-tree'), before)
+}, 30_000)
 
 const mockExecFile = vi.mocked(await import('node:child_process')).execFile
 

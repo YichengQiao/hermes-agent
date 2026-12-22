@@ -561,18 +561,47 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
   )
 }
 
+// Match reviewList's compact status and apply its cap before display sorting.
+// A staged-only write can proceed if every omitted row is unstaged.
+async function reviewWriteStatus(git: ReturnType<typeof gitFor>, scope: 'all' | 'index' | 'commit') {
+  const status = await git.status(['--untracked-files=normal'])
+  const indexOnly = scope === 'index' || (scope === 'commit' && status.staged.length > 0)
+
+  if (
+    status.files.length > REVIEW_FILE_CAP &&
+    (!indexOnly || status.files.some((file, index) => index >= REVIEW_FILE_CAP && isStaged(file)))
+  ) {
+    throw new Error(
+      `Review only shows the first ${REVIEW_FILE_CAP} of ${status.files.length} changes. ` +
+        'Select individual files or use Git to review the full list before proceeding.'
+    )
+  }
+
+  return status
+}
+
 async function reviewStage(repoPath, filePath, gitBin) {
   const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review stage' })
+  const git = gitFor(cwd, requireGit(gitBin))
 
-  await gitFor(cwd, requireGit(gitBin)).raw(filePath ? ['add', '--', filePath] : ['add', '-A'])
+  if (!filePath) {
+    await reviewWriteStatus(git, 'all')
+  }
+
+  await git.raw(filePath ? ['add', '--', filePath] : ['add', '-A'])
 
   return { ok: true }
 }
 
 async function reviewUnstage(repoPath, filePath, gitBin) {
   const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review unstage' })
+  const git = gitFor(cwd, requireGit(gitBin))
 
-  await gitFor(cwd, requireGit(gitBin)).raw(filePath ? ['reset', '-q', 'HEAD', '--', filePath] : ['reset', '-q', 'HEAD'])
+  if (!filePath) {
+    await reviewWriteStatus(git, 'index')
+  }
+
+  await git.raw(filePath ? ['reset', '-q', 'HEAD', '--', filePath] : ['reset', '-q', 'HEAD'])
 
   return { ok: true }
 }
@@ -587,6 +616,7 @@ async function reviewRevert(repoPath, filePath, gitBin) {
     await git.raw(['checkout', 'HEAD', '--', filePath]).catch(() => undefined)
     await git.raw(['clean', '-fd', '--', filePath]).catch(() => undefined)
   } else {
+    await reviewWriteStatus(git, 'all')
     await git.raw(['checkout', 'HEAD', '--', '.']).catch(() => undefined)
     await git.raw(['clean', '-fd']).catch(() => undefined)
   }
@@ -621,7 +651,7 @@ async function reviewRevParse(repoPath, ref, gitBin) {
 async function reviewCommit(repoPath, message, push, gitBin) {
   const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review commit' })
   const git = gitFor(cwd, requireGit(gitBin))
-  const status = await git.status()
+  const status = await reviewWriteStatus(git, 'commit')
 
   if (status.staged.length === 0) {
     await git.raw(['add', '-A'])

@@ -412,6 +412,9 @@ def _offer_pending(completions, target_queue, *, startup: bool = False) -> int:
     """
     home, restored = hermes_home_key(get_hermes_home()), 0
     for completion in completions:
+        # The ledger returns {} for unreadable JSON. A restored flag alone cannot route a copy.
+        if not completion.event:
+            continue
         delegation_id = completion.delegation_id
         with _orphan_lock:
             if (home, delegation_id) in _offered:
@@ -554,7 +557,7 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
                                                    offered, now))
         sweep = dict(now=now, exclude_ids=offered, dead_owners=dead, lost_ids=lost)
         orphans = store.coordination.list_orphan_completion_offers(**sweep)
-        reoffered = [item.delegation_id for item in orphans if item.delegation_id in lost]
+        reoffered = [item.delegation_id for item in orphans if item.event and item.delegation_id in lost]
         if reoffered:
             _note_reoffers(home, reoffered, now)
         restored = _offer_pending(orphans, target_queue)
@@ -654,6 +657,8 @@ def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
         admitted = store.coordination.get_admitted_completion(delegation_id=delegation_id)
         offered = 0
         if admitted is not None:
+            if not admitted.event:
+                return False  # Keep the acknowledgement when there is no usable copy to offer.
             with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
                 _startup_replayed.discard(delegation_id)
             offered = _offer_pending((admitted,), target_queue)

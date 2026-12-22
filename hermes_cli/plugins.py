@@ -1200,7 +1200,9 @@ async def ainvoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     return await manager.ainvoke_hook(hook_name, **kwargs)
 
 
-def render_system_prompt_sections(session_info: Mapping[str, Any]) -> list[RenderedPluginSystemPromptSection]:
+def render_system_prompt_sections(
+    session_info: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
+) -> list[RenderedPluginSystemPromptSection]:
     """Render plugin prompt sections after idempotent plugin discovery."""
     return _ensure_plugins_discovered().render_system_prompt_sections(session_info)
 

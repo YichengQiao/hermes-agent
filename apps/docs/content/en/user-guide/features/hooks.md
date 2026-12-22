@@ -422,21 +422,25 @@ The contract is deliberately narrow:
 
 - IDs are global, stable, 1–128 character lowercase identifiers using only
   letters, numbers, `.`, `_`, and `-`. Duplicate IDs are rejected.
-- `after_memory` is the only placement anchor. Sections are sorted by ID,
-  rendered after memory/profile context and before session metadata; plugins
-  cannot reorder or replace core prompt content.
+- The default `after_memory` position follows memory and precedes session metadata.
+  Use `position="after_identity"` for stable guidance immediately after `SOUL.md`
+  or the default identity. Changing text there invalidates the cache for everything
+  that follows. Sections render in ID order within each position.
 - A callable receives a read-only mapping with `session_id`, `conversation_id`,
-  `model`, `provider`, `platform`, `profile_name`, `cwd`, `client` and `client_version`
-  (`client`/`client_version`: the name and version the creating client declared on
-  `session.create`, `""` when it sent none; a self-declared label, so never grant
-  anything on it). It runs **once for a new
-  session**. Its rendered bytes are frozen on compression and recovered from
-  the already-persisted full system prompt after a process restart/resume;
-  plugin state is not re-read for an existing session.
-- `max_chars` is capped at 4,000 characters. All plugin sections together,
-  including their audit headings, are capped at 8,000 characters and 32
-  sections. Empty, non-string, oversized, aggregate-over-budget, or raising
-  sections are skipped with a warning; prompt construction continues.
+  `session_started_at`, `model`, `provider`, `platform`, `profile_name`, `cwd`,
+  `client` and `client_version`. The last two are self-declared labels from
+  `session.create`, empty when omitted. Never use them for authorization.
+- `session_started_at` is an ISO 8601 UTC string for the plugin conversation.
+  Compression keeps the same start and a branch gets its own. Hermes uses the
+  timestamp in the conversation ID or the stored creation time for an opaque ID.
+  Without either source it falls back to the current agent's start or an empty
+  string. That fallback can change on a fresh process.
+- Hermes freezes both positions until it rebuilds the prompt, for example after
+  compaction. Resuming a saved prompt restores its bytes without invoking callbacks.
+- `max_chars` defaults to 4,000 per section. A plugin can request a higher limit
+  up to 8,000. Both positions share a budget of 32 sections and 8,000 characters,
+  including headings and container markers. A section that exceeds either budget,
+  returns invalid content or raises an exception is skipped.
 - Every accepted section is named in the prompt and logged at session start
   with its plugin, position, and character count.
 

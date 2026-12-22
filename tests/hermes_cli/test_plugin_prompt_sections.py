@@ -67,6 +67,29 @@ def test_render_is_deterministic_bounded_and_session_info_is_read_only(caplog):
     assert "exceeded max_chars" in caplog.text
 
 
+def test_no_sections_skip_session_lookup_and_the_default_limit_still_applies():
+    manager = PluginManager()
+    assert manager.render_system_prompt_sections(lambda: pytest.fail("unexpected session read")) == []
+    _context(manager).register_system_prompt_section("default", "d" * 4001)
+    assert manager.render_system_prompt_sections({}) == []
+
+
+def test_each_position_charges_its_own_frame_against_the_shared_budget():
+    from hermes_cli.plugins import format_system_prompt_sections
+
+    manager = PluginManager()
+    ctx = _context(manager)
+    ctx.register_system_prompt_section("a", "a" * 4200, position="after_identity", max_chars=4200)
+    first = manager.render_system_prompt_sections({})
+    # Fill the budget exactly including the two sets of container markers.
+    room = MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS - len(format_system_prompt_sections(first))
+    # The framed character count takes four digits for both the first and remaining blocks.
+    overhead = len(format_system_prompt_sections(first)) - len(first[0].content)
+    ctx.register_system_prompt_section("b", "b" * (room - overhead + 1))
+    ctx.register_system_prompt_section("c", "c" * (room - overhead))
+    assert [s.id for s in manager.render_system_prompt_sections({})] == ["a", "c"]
+
+
 def test_render_fails_open_for_callback_failure_wrong_type_and_aggregate_budget(caplog):
     manager = PluginManager()
     ctx = _context(manager)

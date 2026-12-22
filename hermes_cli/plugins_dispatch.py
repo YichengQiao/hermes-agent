@@ -124,11 +124,11 @@ def _policy_error_block_directive(
     }
 
 # System-prompt sections are tightly bounded: they become high-trust prompt bytes charged every turn.
-SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory"})
+SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_identity", "after_memory"})
 DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS = 4_000
-MAX_SYSTEM_PROMPT_SECTION_CHARS = 4_000
 MAX_SYSTEM_PROMPT_SECTIONS = 32
 MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS = 8_000
+MAX_SYSTEM_PROMPT_SECTION_CHARS = MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS
 _SYSTEM_PROMPT_SECTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 _SYSTEM_PROMPT_SECTION_HEADING_PREFIX = "## Plugin Context: "
 PLUGIN_SECTIONS_START = "<!-- hermes-plugin-sections:start -->"
@@ -276,6 +276,7 @@ def resolve_plugin_command_result(result: Any) -> Any:
 
 class PluginDispatchMixin:
     _hook_owners: dict[tuple[str, int], str]
+    _system_prompt_sections: dict[str, PluginSystemPromptSection]
 
     @staticmethod
     def _hook_callback_kwargs(callback: Callable, payload: dict[str, Any]) -> dict[str, Any]:
@@ -739,16 +740,20 @@ class PluginDispatchMixin:
         return tuple(self._hooks.get(hook_name, ()))
 
     def render_system_prompt_sections(
-        self, session_info: Mapping[str, Any]
+        self, session_info: Mapping[str, Any] | Callable[[], Mapping[str, Any]],
     ) -> list[RenderedPluginSystemPromptSection]:
         """Render all registered sections deterministically and fail open."""
         from agent.safe_worker_policy import safe_worker_enabled
 
-        if safe_worker_enabled():
+        if not self._system_prompt_sections or safe_worker_enabled():
             return []
+        # Resolving the conversation start can read the store. Skip it on stock prompts.
+        if not isinstance(session_info, Mapping):
+            session_info = session_info()
         frozen_info = types.MappingProxyType(dict(session_info))
         rendered: list[RenderedPluginSystemPromptSection] = []
-        total_chars = len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END) + 2
+        total_chars = 0
+        positions: set[str] = set()
         for _section_id, section in sorted(self._system_prompt_sections.items()):
             if len(rendered) >= MAX_SYSTEM_PROMPT_SECTIONS:
                 logger.warning(
@@ -759,8 +764,10 @@ class PluginDispatchMixin:
             if text is None:
                 continue
             rendered_chars = len(format_system_prompt_section(section.id, text))
-            if rendered:
-                rendered_chars += 2  # canonical ``\n\n`` separator
+            # Each occupied position needs its own container, even when its first ID sorts last.
+            rendered_chars += 2  # newlines around the first block, or between adjacent blocks
+            if section.position not in positions:
+                rendered_chars += len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END)
             if total_chars + rendered_chars > MAX_SYSTEM_PROMPT_SECTIONS_TOTAL_CHARS:
                 logger.warning(
                     "Plugin system prompt section %s (%s) exceeded the aggregate "
@@ -770,6 +777,7 @@ class PluginDispatchMixin:
             rendered.append(
                 RenderedPluginSystemPromptSection(
                     id=section.id, content=text, position=section.position, plugin=section.plugin))
+            positions.add(section.position)
             total_chars += rendered_chars
             logger.info(
                 "Session plugin prompt section: id=%s plugin=%s position=%s chars=%d", section.id,

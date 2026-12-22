@@ -87,6 +87,77 @@ def test_real_aiagent_freezes_section_within_life_and_rerenders_on_invalidate(mo
     assert "example.rules" not in agent._cached_system_prompt_static
 
 
+def test_restore_accepts_legacy_memory_and_ignores_quoted_identity_blocks():
+    from agent import system_prompt as prompts
+
+    from hermes_cli.plugins_dispatch import format_system_prompt_section
+
+    quoted = format_system_prompt_section("nested", "example")
+    block = plugins.format_system_prompt_sections([
+        plugins.RenderedPluginSystemPromptSection(
+            id="guide", content=quoted, position="after_memory", plugin="example"),
+    ])
+    legacy = "Memory\n\n" + block + "\n\nConversation started: Monday"
+    restored = prompts._restore_plugin_prompt_sections(legacy)
+    assert [(s.id, s.content, s.position) for s in restored] == [("guide", quoted, "after_memory")]
+
+    help_text = prompts.HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS
+    project = f"Identity\n\n{help_text}\n\nProject docs\n\n{block}\n\n{help_text}"
+    assert prompts._restore_plugin_prompt_sections(project) == ()
+    assert prompts._restore_plugin_prompt_sections(legacy.replace(f"chars:{len(quoted)}", "chars:2")) == ()
+
+
+def test_plugin_start_follows_the_branch_across_rotation_and_resume(tmp_path):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from agent.system_prompt import _plugin_session_info
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, "parent", "cli")
+        seed_session(db, "branch", "cli", parent_session_id="parent", end_reason="compression")
+        seed_session(db, "20260601_103000_rotated", "cli", parent_session_id="branch")
+        expected = datetime.fromtimestamp(db.sessions.get("branch").started_at, UTC).isoformat()
+        for sid, year in (("branch", 2025), ("20260601_103000_rotated", 2026), ("branch", 2027)):
+            agent = SimpleNamespace(session_id=sid, session_start=datetime(year, 1, 1),
+                                    persistence=db, _session_db=db)
+            info = _plugin_session_info(agent)
+            assert info["conversation_id"] == "branch"
+            assert info["session_started_at"] == expected
+    finally:
+        db.close()
+
+
+def test_identity_section_is_frozen_between_identity_and_help(monkeypatch):
+    from datetime import UTC, datetime
+
+    from agent import system_prompt as prompts
+
+    manager = PluginManager()
+    manager._discovered = True
+    ctx = PluginContext(PluginManifest(name="orientation", key="orientation", source="user"), manager)
+    calls = []
+    ctx.register_system_prompt_section(
+        "orientation.daily", lambda info: calls.append(info["session_started_at"]) or "daily notes",
+        position="after_identity",
+    )
+    monkeypatch.setattr(plugins, "_plugin_manager", manager)
+    monkeypatch.setattr(prompts._pb, "load_soul_md", lambda ctx_len, home_override: "My persona")
+    agent = _real_agent(session_id="20260214_163500_chat")
+    agent.load_soul_identity = True
+    first = build_system_prompt(agent)
+    assert first.startswith("My persona\n\n" + plugins.PLUGIN_SECTIONS_START)
+    assert first.index("daily notes") < first.index("For help with Hermes Agent")
+    assert calls == [datetime(2026, 2, 14, 16, 35).astimezone(UTC).isoformat()]
+    assert prompts._restore_plugin_prompt_sections(first)[0].position == "after_identity"
+    invalidate_system_prompt(agent)
+    build_system_prompt(agent)
+    assert calls == [calls[0], calls[0]]
+
+
 def test_fresh_process_resume_restores_identical_full_prompt_without_callback(tmp_path):
     """The existing persisted full prompt is the only resume state required."""
     db_path = tmp_path / "state.db"
@@ -133,7 +204,9 @@ def test_fresh_process_resume_restores_identical_full_prompt_without_callback(tm
             count = int(calls_path.read_text() or "0") if calls_path.exists() else 0
             calls_path.write_text(str(count + 1))
             return "original bytes" if os.environ["TEST_PHASE"] == "first" else "CHANGED"
-        ctx.register_system_prompt_section("example.rules", render, position="after_memory")
+        ctx.register_system_prompt_section("example.rules", render, position="after_identity")
+        ctx.register_system_prompt_section("example.late", "after memory")
+        agent._use_prompt_caching = True
         plugins._plugin_manager = manager
 
         history = [] if os.environ["TEST_PHASE"] == "first" else [
@@ -141,6 +214,11 @@ def test_fresh_process_resume_restores_identical_full_prompt_without_callback(tm
         ]
         _restore_or_build_system_prompt(agent, None, history)
         restored = agent._cached_system_prompt
+        snapshot = {s.id: s.position for s in agent._plugin_system_prompt_sections_snapshot}
+        assert snapshot == {"example.rules": "after_identity", "example.late": "after_memory"}, snapshot
+        static = agent._cached_system_prompt_static
+        assert static and restored.startswith(static)
+        assert "original bytes" in static and "example.late" not in static
         calls_after_restore = int(calls_path.read_text())
         rebuilt_equal = None
         rebuilt_has_changed = None

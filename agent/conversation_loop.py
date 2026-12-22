@@ -910,8 +910,8 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
         built_for_this_surface = _restore_pinned_tools(agent, session_row)
         if announced_switch:
             note_inert_pinned_tools(agent, built_for_this_surface)
-        # Prompt-section callbacks are new-session-only; recover their frozen bytes
-        # from the persisted prompt so a compression rebuild keeps them. The static
+        # Recover both plugin positions without running callbacks during resume.
+        # A later invalidation can render them again. The static
         # prefix is not persisted either; rebuild it for the early cache breakpoint or
         # fresh-per-turn gateway agents fall back to the single-breakpoint layout
         # (reconstruct_static_prefix gates on _use_prompt_caching, fails open to legacy).

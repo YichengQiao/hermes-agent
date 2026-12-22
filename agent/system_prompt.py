@@ -92,13 +92,44 @@ def _plugin_session_info(agent: Any) -> dict[str, str]:
     except Exception:
         cwd = ""
     info = {k: str(getattr(agent, k, None) or "") for k in ("session_id", "model", "provider", "platform")}
+    root = conversation_id(agent)
     info.update(profile_name=_active_profile_name(agent, _ambient_plugin_profile_name), cwd=cwd,
-                conversation_id=conversation_id(agent))
+                conversation_id=root, session_started_at=_plugin_session_start(agent, root))
     # The creating client's self-declared label ("" when none): plugin data only, never prompt text.
     from hermes_cli.plugin_session import session_client
     client = session_client() or {}
     info.update(client=client.get("name", ""), client_version=client.get("version", ""))
     return info
+
+
+def _plugin_session_start(agent: Any, root: str) -> str:
+    """UTC start of the plugin conversation. A branch has its own root, a rotation keeps it."""
+    from datetime import UTC, datetime
+
+    # A first prompt can precede insertion of its session row. Use the same immutable
+    # local-wall-clock stamp on every rebuild, even once that row exists.
+    if re.match(r"^\d{8}_\d{6}", root):
+        try:
+            return datetime.strptime(root[:15], "%Y%m%d_%H%M%S").astimezone(UTC).isoformat()
+        except (ValueError, OSError, OverflowError):
+            pass
+    db = getattr(agent, "_session_db", None)
+    if root and db is not None:
+        from agent.agent_init_session import agent_interface
+        from agent.runtime_session_store import call_off_event_loop
+        try:
+            store = agent_interface(agent)
+            if store is not None:
+                row = call_off_event_loop(store.sessions.get, root)
+                stamp = row.started_at if row is not None else None
+            else:
+                stamp = (call_off_event_loop(db.get_session, root) or {}).get("started_at")
+            if isinstance(stamp, (int, float)):
+                return datetime.fromtimestamp(stamp, UTC).isoformat()
+        except Exception:
+            logger.debug("Plugin conversation start unavailable", exc_info=True)
+    start = getattr(agent, "session_start", None)
+    return start.astimezone(UTC).isoformat() if isinstance(start, datetime) else ""
 
 
 def _ambient_plugin_profile_name() -> str:
@@ -130,7 +161,7 @@ def _frozen_plugin_prompt_sections(agent: Any) -> tuple:
     else:
         try:
             from hermes_cli.plugins import render_system_prompt_sections
-            rendered = tuple(render_system_prompt_sections(_plugin_session_info(agent)))
+            rendered = tuple(render_system_prompt_sections(lambda: _plugin_session_info(agent)))
         except Exception as exc:
             rendered = getattr(agent, "_plugin_system_prompt_sections_previous", None)
             if rendered:
@@ -146,26 +177,45 @@ def _restore_plugin_prompt_sections(prompt: str) -> tuple:
     """Recover frozen section bytes from the persisted full prompt.  Only the
     exact canonical container emitted by core is accepted — user/project text
     may resemble a frame."""
+    from hermes_cli.plugins import PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START
+
+    if PLUGIN_SECTIONS_START not in prompt:
+        return ()
+    # Only the first core help block can bound the stable section. A project file
+    # quoting a later copy of that guidance cannot promote its own text into the prefix.
+    help_offsets = (prompt.find("\n\n" + help_text) for help_text in
+                    (HERMES_AGENT_HELP_GUIDANCE, HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS))
+    boundary = min((offset for offset in help_offsets if offset >= 0), default=0)
+    early = ()
+    if prompt.endswith(PLUGIN_SECTIONS_END, 0, boundary):
+        start = prompt.rfind(PLUGIN_SECTIONS_START, 0, boundary)
+        if start >= 0:
+            early = _parse_plugin_frame(prompt[start:boundary], "after_identity")
+    # Current prompts put the profile line here. Older prompts went straight to the date.
+    start = prompt.rfind(PLUGIN_SECTIONS_START, boundary)
+    end = prompt.find(PLUGIN_SECTIONS_END, start) if start >= 0 else -1
+    if end >= 0:
+        after = end + len(PLUGIN_SECTIONS_END)
+        if prompt.startswith(("\n\nActive Hermes profile:", "\n\nConversation started:"), after):
+            return early + _parse_plugin_frame(prompt[start:after], "after_memory")
+    return early
+
+
+def _parse_plugin_frame(framed: str, position: str) -> tuple:
     from hermes_cli.plugins import (
-        MAX_SYSTEM_PROMPT_SECTION_CHARS, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
+        MAX_SYSTEM_PROMPT_SECTION_CHARS, PLUGIN_SECTIONS_START,
         RenderedPluginSystemPromptSection, format_system_prompt_sections,
     )
-    start = prompt.rfind(PLUGIN_SECTIONS_START)
-    end = prompt.find(PLUGIN_SECTIONS_END, start + len(PLUGIN_SECTIONS_START)) if start >= 0 else -1
-    if end < 0:
-        return ()
-    after_end = end + len(PLUGIN_SECTIONS_END)
-    if not prompt[after_end:].startswith("\n\nConversation started:"):
-        return ()
-    framed = prompt[start:after_end]
     restored = []
-    for match in _PLUGIN_SECTION_FRAME_RE.finditer(framed):
+    cursor = len(PLUGIN_SECTIONS_START) + 1
+    while match := _PLUGIN_SECTION_FRAME_RE.match(framed, cursor):
         content_len = int(match.group("chars"))
-        content = framed[match.end() : match.end() + content_len]
-        if content_len > MAX_SYSTEM_PROMPT_SECTION_CHARS or len(content) != content_len:
-            continue
+        if content_len > MAX_SYSTEM_PROMPT_SECTION_CHARS:
+            return ()
+        content = framed[match.end():match.end() + content_len]
         restored.append(RenderedPluginSystemPromptSection(id=match.group("id"), content=content,
-                                                          position="after_memory", plugin="persisted-prompt"))
+                                                          position=position, plugin="persisted-prompt"))
+        cursor = match.end() + content_len + 2
     return tuple(restored) if format_system_prompt_sections(restored) == framed else ()
 
 
@@ -856,9 +906,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # Skills are runtime-mutable, so the index leads the volatile band: on a longest-prefix
     # backend an unchanged index stays inside the reused prefix; a changed one re-prefills from here.
     volatile_parts: list[str] = [skills_prompt, *_memory_parts(agent)]
-    # Plugin sections are confined to one coarse anchor in the volatile tail so
-    # a resumed process can reconstruct the stable prefix without re-running plugins.
-    volatile_parts.extend(_plugin_section_blocks(_frozen_plugin_prompt_sections(agent), "after_memory"))
+    # Render once at the usual boundary. Only opted-in sections enter the stable prefix.
+    sections = _frozen_plugin_prompt_sections(agent)
+    stable_parts[_help_guidance_slot:_help_guidance_slot] = _plugin_section_blocks(sections, "after_identity")
+    volatile_parts.extend(_plugin_section_blocks(sections, "after_memory"))
     # The profile line names this home's path, so it rides in the volatile tier: the stable
     # prefix then stays byte-identical across every profile (and home) on the host.
     volatile_parts.append(_active_profile_line(agent))

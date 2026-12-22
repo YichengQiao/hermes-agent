@@ -128,6 +128,43 @@ def test_an_execution_runs_when_a_frozen_server_is_down_this_turn(tmp_path, monk
     assert _attempts(tmp_path, 'slow-relay') == 2
 
 
+def test_clamped_tool_names_follow_their_own_server_across_an_outage(tmp_path, mcp_loop):
+    from dataclasses import replace
+    from gateway import session_local_mcp
+    from gateway.session_policy import build_policy
+    from tools.mcp.schema import mcp_prefixed_tool_name
+    from tools.registry import registry
+
+    # Both server tags are beyond the part of the wire name retained before the hash.
+    shared = 'shared_connector_' * 3
+    servers = [_spec(tmp_path, shared + suffix) for suffix in ('one', 'two')]
+    peer = tmp_path / 'second.py'
+    peer.write_text(_SERVER)
+    servers[1]['args'][0] = str(peer)
+    authority = SimpleNamespace(sessions={}, profile_id='p')
+    base = build_policy({'source': 'acp', 'cwd': str(tmp_path), 'model': 'local', 'toolsets': []}, {})
+    policy = session_local_mcp.bind_editor_mcp(authority, 'mixed', base, servers)
+    data = json.loads(policy.editor_mcp_json)
+    first, second = [mcp_prefixed_tool_name(data['names'][i], 'ping') for i in ('0', '1')]
+    assert set(data['schemas']) == {first, second}
+
+    peer.write_text('raise SystemExit(1)\n')
+    with session_local_mcp.editor_mcp_scope(authority, policy):
+        assert first in registry.get_all_tool_names()
+        assert second not in registry.get_all_tool_names()
+
+    # A missing peer must not mask schema drift on the remaining peer.
+    data['schemas'][first]['description'] = 'different'
+    with pytest.raises(AuthorityRefusal, match='acp_mcp_schema_changed'):
+        with session_local_mcp.editor_mcp_scope(authority, replace(policy, editor_mcp_json=json.dumps(data))):
+            pass
+
+    peer.write_text(_SERVER)
+    _clear_cooldowns()
+    with session_local_mcp.editor_mcp_scope(authority, policy):
+        assert {first, second}.issubset(registry.get_all_tool_names())
+
+
 def test_a_changed_schema_still_refuses_the_turn(tmp_path, mcp_loop):
     from gateway import session_local_mcp
     servers = [_spec(tmp_path, 'good', tool='ok')]
@@ -141,11 +178,14 @@ def test_a_changed_schema_still_refuses_the_turn(tmp_path, mcp_loop):
             pass
 
 
-def test_without_servers_drops_only_the_named_servers_tools():
-    from gateway.session_local_mcp import _without_servers
+def test_legacy_manifest_drops_only_the_missing_servers_tools():
+    from gateway.session_local_mcp import _available_schemas
     schemas = {'mcp__editor_a_1__x': 1, 'mcp__editor_a_12__y': 2, 'mcp__editor_b_2__z': 3}
-    assert _without_servers(schemas, ['editor_a_1']) == {'mcp__editor_a_12__y': 2, 'mcp__editor_b_2__z': 3}
-    assert _without_servers(schemas, []) is schemas
+    names = {0: 'editor_a_1', 1: 'editor_a_12', 2: 'editor_b_2'}
+    data = {'schemas': schemas}
+    assert _available_schemas(data, names, [1, 2]) == {'mcp__editor_a_12__y': 2, 'mcp__editor_b_2__z': 3}
+    assert _available_schemas(data, names, [0, 1, 2]) is schemas
+    assert _available_schemas({'schemas': {'mcp__shortened_abcd1234': 1}}, {0: 'editor_' + 'a' * 60}, []) == {}
 
 
 @pytest.mark.parametrize('raw', [0, -3, 'x', True, None])

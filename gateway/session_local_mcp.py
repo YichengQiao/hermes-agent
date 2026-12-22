@@ -167,11 +167,38 @@ def _tool_prefix(name):
     return f'mcp__{sanitize_mcp_name_component(name)}__'
 
 
-def _without_servers(schemas, names):
-    """*schemas* (a frozen manifest's) minus the tools of the servers named in *names*. The ``__``
-    after each server name keeps one server's prefix from matching another's."""
-    prefixes = tuple(_tool_prefix(name) for name in names)
-    return {tool: schema for tool, schema in schemas.items() if not tool.startswith(prefixes)} if prefixes else schemas
+def _ambiguous_tool_owners(schemas, names):
+    """Record the server index only where the wire name cannot identify its owner.
+    The provider length limit can cut off the tag, and server names can contain '__'."""
+    from tools.registry import registry
+    prefixes = {i: _tool_prefix(name) for i, name in names.items()}
+    indexes = {f'mcp-{name}': i for i, name in names.items()}
+    owners = {}
+    for tool in schemas:
+        toolset = registry.get_toolset_for_tool(tool)
+        if toolset is None or toolset not in indexes:
+            raise AuthorityRefusal('acp_mcp_schema_changed')
+        owner = indexes[toolset]
+        if [i for i, prefix in prefixes.items() if tool.startswith(prefix)] != [owner]:
+            owners[tool] = owner
+    return owners
+
+
+def _available_schemas(data, names, connected):
+    """Compare only connected servers, keeping legacy manifests with full prefixes readable."""
+    if len(connected) == len(names):
+        return data['schemas']
+    if not connected:
+        return {}
+    owners = data.get('tool_owners', {})
+    missing = tuple(_tool_prefix(name) for i, name in names.items() if i not in connected)
+
+    def available(tool):
+        if tool in owners:
+            return owners[tool] in connected
+        return not tool.startswith(missing)
+
+    return {tool: schema for tool, schema in data['schemas'].items() if available(tool)}
 
 
 class _Held:
@@ -283,12 +310,15 @@ def rebind_editor_mcp(authority, sid, policy, servers):
             _disconnect(held, scope)
         names = _server_names(scope, servers)
         with _borrowed(authority, scope, servers, names, policy.cwd, partial=True) as (schemas, connected):
+            owners = _ambiguous_tool_owners(schemas, names)
             for i in sorted(set(names) - set(connected)):
                 logger.warning("Editor MCP server %r failed discovery; session %s continues without it",
                                servers[i].get('name'), sid)
         names = {i: names[i] for i in connected}
         data = {'scope': scope, 'fingerprint': fingerprint(servers), 'schemas': schemas,
                 'names': {str(i): name for i, name in names.items()}}
+        if owners:
+            data['tool_owners'] = owners
         toolsets |= {f'mcp-{name}' for name in names.values()}
     rebound = replace(policy, editor_mcp_json=_json(data) if data else None, toolsets=tuple(sorted(toolsets)))
     changed = ((old or {}).get('schemas', {}) != (data or {}).get('schemas', {})
@@ -539,8 +569,7 @@ def editor_mcp_scope(authority, policy):
     names = _frozen_names(data, servers)
     with _borrowed(authority, data['scope'], servers, names, policy.cwd) as (schemas, connected):
         # A server missing this turn is compared out, not reported as drift: the frozen manifest stays.
-        missing = [names[i] for i in sorted(set(names) - set(connected))]
-        if schemas != _without_servers(data['schemas'], missing):
+        if schemas != _available_schemas(data, names, connected):
             # Drift is re-frozen by the drain before a claim; inside an execution the manifest never changes.
             raise AuthorityRefusal('acp_mcp_schema_changed')
         yield

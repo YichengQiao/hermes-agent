@@ -376,6 +376,64 @@ def _run_red(c, args=_PYTEST):
     return c.after_call("terminal", args, _RED, failed=True)
 
 
+@pytest.mark.parametrize(("observer", "args"), [
+    ("terminal", {"command": "ls"}),
+    ("terminal", {"command": "pwd && ls -la"}),
+    ("todo", {"todos": [{"content": "try again"}]}),
+    ("memory", {"action": "add", "content": "pending"}),
+    ("delegate_task", {"action": "list"}),
+    ("cronjob", {"action": "list"}),
+])
+def test_observation_does_not_reopen_an_unchanged_search(observer, args):
+    c = _HARD()
+    search = {"query": "same"}
+    for _ in range(5):
+        assert c.before_call("web_search", search).allows_execution
+        c.after_call("web_search", search, '{"error":"offline"}')
+        c.after_call(observer, args, '{"exit_code":0,"output":"ok"}')
+    decision = c.before_call("web_search", search)
+    assert (decision.action, decision.code, decision.count) == ("steer", "repeated_exact_failure_steer", 6)
+
+
+def test_a_running_process_poll_preserves_failures_until_the_command_exits():
+    c = _HARD()
+    for _ in range(5):
+        _run_red(c)
+    poll = {"action": "poll", "session_id": "abc"}
+    c.after_call("process", poll, '{"status":"running","uptime_seconds":3}')
+    assert c.before_call("terminal", _PYTEST).action == "steer"
+    c.after_call("process", poll, '{"status":"exited","exit_code":0}')
+    assert c.before_call("terminal", _PYTEST).allows_execution
+
+
+@pytest.mark.parametrize(("tool", "args", "result"), [
+    ("delegate_task", {"action": "list"}, '{"tasks":[]}'),
+    ("patch", {"path": "notes.txt"}, '{"success":true}'),
+])
+def test_unrelated_success_between_distinct_search_failures_keeps_the_unattended_halt(tool, args, result):
+    c = _HARD()
+    for i in range(8):
+        decision = c.after_call("web_search", {"query": str(i)}, '{"error":"offline"}')
+        if i < 7:
+            assert not decision.should_halt
+            c.after_call(tool, args, result)
+    assert (decision.action, decision.code) == ("halt", "same_tool_failure_halt")
+
+
+@pytest.mark.parametrize("command", ["ls > inventory.txt", "python build.py", "ls && touch ready"])
+def test_a_shell_change_reopens_a_failed_test_and_a_stale_read(command):
+    c = _HARD()
+    read = {"path": "inventory.txt"}
+    for _ in range(5):
+        _run_red(c)
+        c.after_call("read_file", read, '{"content":"previous"}')
+    assert c.before_call("terminal", _PYTEST).action == "steer"
+    assert c.before_call("read_file", read).action == "steer"
+    c.after_call("terminal", {"command": command}, '{"exit_code":0}')
+    assert c.before_call("terminal", _PYTEST).allows_execution
+    assert c.before_call("read_file", read).allows_execution
+
+
 def test_fix_retest_loop_is_never_hard_stopped():
     c = _HARD()
     for i in range(12):

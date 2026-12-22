@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping
@@ -60,12 +61,12 @@ FAILURE_TOLERANT_TOOL_NAMES = frozenset({
     "terminal", "execute_code", "process_manage", "process", "browser_navigate", "web_extract",
 })
 
-# A successful call to one of these marks progress for every failing signature still counted
-# this turn: the next retry is a new experiment (edit -> re-run), not a replay.
+# A successful mutation can make a retry a new experiment (edit -> re-run).
+# Bookkeeping such as todo and memory updates doesn't repair another tool.
 PROGRESS_RESET_TOOL_NAMES = frozenset({
     "write_file", "patch", "terminal", "execute_code", "browser_click", "browser_type", "browser_press",
     "browser_navigate", "process_manage", "process", "delegate_task", "send_message", "cronjob",
-    "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
+    "cronjob_manage", "skill_manage",
 })
 
 # ``action`` values that only read state: an identical-args call that succeeds with a changing
@@ -478,11 +479,10 @@ class ToolCallGuardrailController:
 
         self._exact_failure_counts.pop(signature, None)
         self._same_tool_failure_sigs.pop(tool_name, None)
-        # A successful mutation is progress for every failing signature still counted
-        # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
-        if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
+        # Only this tool's success clears its distinct failures. A mutation can
+        # still make an exact retry or a fresh read useful.
+        if _marks_progress(tool_name, args, result):
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
-            self._same_tool_failure_sigs.clear()
             # The state reads observe may have moved, so a read refused as unchanged runs again.
             self._no_progress.clear()
         replay_hash = _replay_result_hash(result) if self._tracks_successful_replay(tool_name, args) else None
@@ -728,6 +728,27 @@ def _drives_live_ui(tool_name: str) -> bool:
     """Browser / desktop drivers (built-in ``browser_*``, MCP ``*__browser_*``, ``computer_use``):
     the same scroll, key press or page script legitimately repeats while the page moves under it."""
     return tool_name == "computer_use" or tool_name.rpartition("__")[2].startswith("browser_")
+
+
+def _marks_progress(tool_name: str, args: Mapping[str, Any], result: str | None) -> bool:
+    if file_mutation_result_landed(tool_name, result):
+        return True
+    if tool_name not in PROGRESS_RESET_TOOL_NAMES:
+        return False
+    if tool_name == "terminal":
+        # Recognize only simple diagnostics, including our own "pwd && ls -la"
+        # hint. Redirects, substitutions and unknown commands can change files.
+        command = args.get("command")
+        return not isinstance(command, str) or not all(
+            re.fullmatch(r"(?:pwd|ls)(?:[ \t]+[-\w./]+)*", part.strip())
+            for part in command.split("&&")
+        )
+    action = str(args.get("action") or "").strip().lower()
+    if tool_name in {"process", "process_manage"} and action in {"poll", "wait"}:
+        # A finished background command may have produced the file we're waiting for.
+        data = safe_json_loads(result or "")
+        return not (isinstance(data, dict) and data.get("status") in ("running", "timeout"))
+    return action not in _READ_ONLY_ACTIONS
 
 
 def _coerce_args(args: Mapping[str, Any] | None) -> Mapping[str, Any]:

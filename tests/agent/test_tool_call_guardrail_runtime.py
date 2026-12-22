@@ -425,6 +425,37 @@ def test_read_only_tool_may_quote_current_context_prune_marker():
     dispatch.assert_called_once()
 
 
+def test_failed_search_alternating_with_a_listing_only_dispatches_five_searches():
+    agent = _make_agent("web_search", "terminal", max_iterations=16)
+    search = ("web_search", {"query": "same"})
+    listing = ("terminal", {"command": "ls -la"})
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls",
+                       tool_calls=[_mock_tool_call(name, json.dumps(args), f"c{i}")])
+        for i, (name, args) in enumerate([search, listing] * 5 + [search])
+    ] + [_mock_response(content="done", finish_reason="stop")]
+    dispatched = []
+
+    def respond(name, args, task_id, **kwargs):
+        dispatched.append(name)
+        if name == "web_search":
+            return json.dumps({"error": "search unavailable"})
+        return json.dumps({"output": "notes.txt", "exit_code": 0})
+
+    with (
+        patch("tools.calls.handle_function_call", side_effect=respond),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("check the search results")
+
+    assert dispatched == ["web_search", "terminal"] * 5
+    last = next(m for m in reversed(result["messages"]) if m["role"] == "tool")
+    assert last["tool_call_id"] == "c10" and "repeated_exact_failure_steer" in last["content"]
+    assert result["final_response"] == "done" and "guardrail" not in result
+
+
 def test_default_run_conversation_warns_without_guardrail_halt():
     agent = _make_agent("web_search", max_iterations=10)
     same_args = {"query": "same"}

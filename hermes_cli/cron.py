@@ -364,6 +364,7 @@ def cron_tick():
 # What happened to the run's message, as `cron runs` prints it.
 _DELIVERY_OUTCOME_LABELS = {
     "delivered": ("delivered", Colors.GREEN),
+    "acknowledged": ("acknowledged (unconfirmed)", Colors.YELLOW),
     "failed": ("NOT delivered", Colors.RED),
     "unknown": ("unknown (may have arrived)", Colors.YELLOW),
     "unverified": ("failed or cut off (queue unreadable)", Colors.YELLOW),

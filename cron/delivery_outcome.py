@@ -235,6 +235,9 @@ _UNDELIVERED_NOTES = {
                "seen it, so do not treat it as already reported."),
     "not_configured": ("That output was not delivered anywhere (the job had no delivery target). "
                        "The user has not seen it."),
+    "acknowledged": ("At least one target acknowledged the previous output without confirming "
+                     "delivery. The user may already have seen it. Do not resend it solely "
+                     "because confirmation is missing."),
     "queued": "Delivery of that output was never confirmed; the user may not have seen it.",
     "unknown": ("Delivery of that output is unknown. It may already have reached the user. "
                 "Do not resend it solely because confirmation is missing."),
@@ -272,7 +275,12 @@ def reported_outcomes(rows: list[dict]) -> dict[str, Optional[str]]:
 
     A ``failed`` run the queue cannot be read for is ``unverified``: it may be a refusal or a
     fenced send, so neither "the user has not seen it" nor "it may have arrived" is true."""
-    outcomes = {row["id"]: row.get("delivery_outcome") for row in rows}
+    outcomes = {}
+    for row in rows:
+        outcome = row.get("delivery_outcome")
+        if outcome == "delivered" and row.get("delivery_ack_unverified"):
+            outcome = "acknowledged"
+        outcomes[row["id"]] = outcome
     candidates = [key for key, value in outcomes.items() if value in ("failed", "queued")]
     try:
         unknown = _unknown_deliveries(candidates)

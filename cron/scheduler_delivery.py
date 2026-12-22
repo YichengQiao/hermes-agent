@@ -20,7 +20,7 @@ from typing import Any, List, Optional
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
-from cron import inbox as _inbox
+from cron import executions, inbox as _inbox
 
 
 # Log-record parity with the origin module.
@@ -1125,6 +1125,8 @@ def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
 def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     """Persist targets acked without evidence, queued Bot Chat receipts and which execution
     failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
+    if unverified_targets and job.get("execution_id"):
+        executions.mark_delivery_ack_unverified(job["id"], job["execution_id"])
     new_value = list(unverified_targets) or None
     queued = {target: receipt for target, receipt in
               job.get("_bot_chat_delivery_receipts", {}).items()
@@ -1860,8 +1862,6 @@ def _deliver_result(
     wrap_response = _should_wrap_cron_response(job, user_cfg)
     # Mark live sends FINAL so the platform pushes them (Telegram "important" mode mutes otherwise).
     notify_delivery = _cron_delivery_notify_enabled(user_cfg)
-    # Targets acked with NO evidence (bare SendResult(success=True) — Slack/Matrix/Mattermost);
-    # persisted as ``last_delivery_unverified`` so `hermes cron list` shows it.
     unverified_targets: list = []
     if wrap_response:
         task_name = job.get("name", job["id"])

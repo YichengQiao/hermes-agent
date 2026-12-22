@@ -104,6 +104,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "ON executions(status, claimed_at DESC, id DESC)"
     )
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
+    add_column_if_missing(conn, "executions", "delivery_ack_unverified",
+                          "delivery_ack_unverified INTEGER NOT NULL DEFAULT 0")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
     conn.execute(
@@ -461,6 +463,21 @@ def execution_owner_live(execution_id: str, job_id: str) -> bool:
     with _transaction() as conn:
         row = _recoverable_row(conn, execution_id, job_id)
     return row is not None and _row_owner_live(row)
+
+
+def mark_delivery_ack_unverified(job_id: str, execution_id: str) -> None:
+    """Keep missing evidence across finish and queue settlement, whichever happens first."""
+    try:
+        with _transaction() as conn:
+            conn.execute(
+                """UPDATE executions SET delivery_ack_unverified=1
+                   WHERE job_id=? AND id=?
+                     AND (status IN ('claimed','running') OR delivery_outcome='queued')""",
+                (job_id, execution_id),
+            )
+    except (OSError, sqlite3.Error):
+        # The send already happened. A failed audit write must never trigger another send.
+        logger.warning("Could not record unverified delivery for run %s", execution_id, exc_info=True)
 
 
 def settle_delivery_outcome(execution_id: str, outcome: str) -> bool:

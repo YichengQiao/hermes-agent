@@ -812,10 +812,14 @@ A failed delivery stays visible after later runs:
   tick sends nothing, so it keeps the previous send's error. Only a later send
   clears it.
 - **`hermes cron runs` prints each run's delivery outcome**: `delivered`,
-  `NOT delivered`, `unknown (may have arrived)` (a send cut off mid-way, which
-  is never retried), `delivery pending`, `not delivered: no target`,
-  `nothing sent` (a silent run) or `notice withheld`. When the delivery queue
-  file exists but cannot be read, a failed send shows as
+  `acknowledged (unconfirmed)`, `NOT delivered`, `unknown (may have arrived)`
+  (a send cut off mid-way, which is never retried), `delivery pending`,
+  `not delivered: no target`,
+  `nothing sent` (a silent run) or `notice withheld`. An unconfirmed acknowledgement
+  means at least one live adapter reported success without a message ID or raw
+  response. The message may have arrived, so cron doesn't retry it. Later runs
+  keep their own delivery status. When the delivery queue file exists but
+  cannot be read, a failed send shows as
   `failed or cut off (queue unreadable)` and a warning in the log names the file.
 - **Continuity says when the user never saw the last output.** With
   `continuity=true`, if the previous run's message was refused, had no target,

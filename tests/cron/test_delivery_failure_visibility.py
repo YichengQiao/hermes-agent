@@ -5,6 +5,9 @@ run's delivery outcome, and the next run's continuity block says the previous ou
 reached the user.
 """
 from cron import executions, jobs
+from cron.delivery_outcome import previous_output_delivery_note, reported_outcomes
+from cron.scheduler_delivery import _record_delivery_verification
+from hermes_cli.cron import cron_runs
 
 REFUSAL = "Bad Request: can't parse entities: unsupported start tag"
 
@@ -27,12 +30,52 @@ def test_cron_runs_prints_each_runs_delivery_outcome(tmp_path, monkeypatch, caps
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     refused = executions.create_execution("runs-job", source="builtin")
     executions.finish_execution(refused["id"], success=True, delivery_outcome="failed")
-    from hermes_cli.cron import cron_runs
 
     cron_runs("runs-job", limit=10)
 
     line = next(line for line in capsys.readouterr().out.splitlines() if refused["id"] in line)
     assert "NOT delivered" in line
+
+
+def test_cron_runs_keeps_unconfirmed_acks_per_execution(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    job = jobs.create_job(prompt="p", schedule="every 1h", deliver="telegram:fixture")
+
+    def finish(targets, outcome):
+        run = executions.create_execution(job["id"], source="builtin")
+        job["execution_id"] = run["id"]
+        _record_delivery_verification(job, targets)
+        executions.finish_execution(run["id"], success=True, delivery_outcome=outcome)
+        return run["id"]
+
+    first = finish(["telegram:fixture"], "delivered")
+    # The job-level warning is unchanged, but the next run needs its own evidence.
+    second = finish(["telegram:fixture"], "delivered")
+    assert "Do not resend" in previous_output_delivery_note(job)
+    refused = finish(["telegram:fixture"], "failed")
+    confirmed = finish([], "delivered")
+    assert previous_output_delivery_note(job) == ""
+    assert not jobs.get_job(job["id"])["last_delivery_unverified"]
+
+    # A late notice carrying the same execution ID cannot rewrite a settled delivery.
+    _record_delivery_verification(job, ["telegram:fixture"])
+    cron_runs(job["id"])
+    lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines() if line}
+    assert "acknowledged (unconfirmed)" in lines[first]
+    assert "acknowledged (unconfirmed)" in lines[second]
+    assert "NOT delivered" in lines[refused]
+    assert "delivered" in lines[confirmed] and "unconfirmed" not in lines[confirmed]
+
+
+def test_gateway_ack_after_run_settles_without_claiming_delivery(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    job = jobs.create_job(prompt="p", schedule="every 1h", deliver="telegram:fixture")
+    run = executions.create_execution(job["id"], source="builtin")
+    executions.finish_execution(run["id"], success=True, delivery_outcome="queued")
+    _record_delivery_verification(dict(job, execution_id=run["id"]), ["telegram:fixture"])
+    assert reported_outcomes([executions.get_execution(run["id"])])[run["id"]] == "queued"
+    executions.settle_delivery_outcome(run["id"], "delivered")
+    assert reported_outcomes([executions.get_execution(run["id"])])[run["id"]] == "acknowledged"
 
 
 def test_continuity_says_the_previous_output_was_never_delivered(tmp_path, monkeypatch):

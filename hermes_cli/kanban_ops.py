@@ -77,6 +77,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "concurrency_caps": {
+                key: caps[key] for key in ("max_in_progress", "max_spawn", "max_in_progress_per_profile")
+            },
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped

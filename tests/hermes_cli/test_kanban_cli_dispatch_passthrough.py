@@ -25,6 +25,36 @@ def isolated_kanban_home(monkeypatch):
     yield test_home
 
 
+@pytest.mark.parametrize(("configured", "limit", "spawns"), [(5, 5, 2), (None, 8, 3)])
+def test_dispatch_json_reports_effective_caps(
+    tmp_path, monkeypatch, capsys, all_assignees_spawnable, configured, limit, spawns,
+):
+    """A shared board can be dispatched from a profile with a different host cap (#174419)."""
+    import json
+
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as kbd, kanban_ops
+
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    cfg = {"max_spawn": 4, "max_in_progress_per_profile": 3, "default_assignee": "worker"}
+    if configured is not None:
+        cfg["max_in_progress"] = configured
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"kanban": cfg})
+    monkeypatch.setattr(kbd, "derive_default_max_in_progress", lambda: 8)
+    monkeypatch.setattr(kbd, "_memory_pressure_level", lambda: "normal")
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        for index in range(3):
+            assert kb.claim_task(conn, kb.create_task(conn, title=f"busy {index}", assignee="busy"))
+            kb.create_task(conn, title=f"next {index}", assignee="worker")
+
+    assert kanban_ops._cmd_dispatch(argparse.Namespace(dry_run=True, max=6, json=True)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["spawned"]) == spawns
+    assert payload["concurrency_caps"] == {
+        "max_spawn": 6, "max_in_progress": limit, "max_in_progress_per_profile": 3,
+    }
+
+
 def test_cli_dispatch_passes_max_in_progress_from_config(isolated_kanban_home, monkeypatch):
     """#33488: hermes kanban dispatch must pass kanban.max_in_progress from
     config to dispatch_once. Without this, the global concurrency cap is

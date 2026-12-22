@@ -1054,6 +1054,14 @@ mapping, or a cap that is not a whole number. So a `max_spawn: 0` pause holds th
 The interval, failure limit, stale timeout, orphan reconcile and default assignee settings are
 read once at gateway start.
 
+For a manual dispatch, `--board` selects the shared board. The CLI reads the caps from the
+profile running the command, which can differ from the gateway profile. Check
+`concurrency_caps` in the output of `hermes kanban --board <board> dispatch --json` to see
+the limits used for that pass, including the memory-derived default for an unset
+`max_in_progress`. A `null` limit means that cap is unset. The `--max` flag overrides only
+`max_spawn`. To keep a shared board under one host limit, set the same `max_in_progress`
+in each profile that dispatches work.
+
 ### Scheduled parks wake on their deadline
 
 `hermes kanban schedule <id>` (or a worker's `kanban_schedule` tool call) parks a card in

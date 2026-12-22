@@ -1,11 +1,16 @@
 import json
 import sys
 
+import hermes_cli.main as main_mod
 from hermes_cli.session_export import export_record_count, render_sessions_export
 from hermes_cli.session_export_html import (
     _generate_messages_html,
     generate_multi_session_html_export,
 )
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN, SUMMARY_PREFIX, _SUMMARY_END_MARKER
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 def _sample_session():
@@ -95,11 +100,55 @@ def test_export_record_count_switches_unit_for_prompt_only_exports():
     )
 
 
-def test_sessions_export_cli_prompt_only_stdout(monkeypatch, capsys, tmp_path):
-    import hermes_cli.main as main_mod
-    from persistence_assembly import open_persistence, profile_scope
-    from tests.fixtures.storage_seed import seed_messages, seed_session
+def test_prompt_export_keeps_the_live_request_and_steer_without_their_wrappers():
+    handoff = f"{SUMMARY_PREFIX}\nold summary detail\n{_SUMMARY_END_MARKER}"
+    marker = f"{STEER_MARKER_OPEN}\nUse the second file.\n{STEER_MARKER_CLOSE}"
+    session = {"id": "history", "messages": [
+        {"id": 10, "role": "user", "content": handoff, "_compressed_summary": True},
+        {"id": 11, "role": "user", "content": "internal event", "display_kind": "hidden"},
+        {"id": 12, "role": "user", "content": f"{handoff}\n\nCompare these files.",
+         "_compressed_summary": True, "display_kind": "hidden", "platform_message_id": "m12"},
+        {"id": 13, "role": "user", "display_kind": "steer", "content": "Compare these files.", "api_content": marker},
+        {"id": 14, "role": "user", "content": "Explain this literal:\n" + marker},
+    ]}
+    original = json.dumps(session)
+    records = [json.loads(line) for line in render_sessions_export([session], only="user-prompts").splitlines()]
+    assert [(row["index"], row["message_id"], row["text"]) for row in records] == [
+        (1, 12, "Compare these files."),
+        (2, 13, "Use the second file."),
+        (3, 14, "Explain this literal:\n" + marker),
+    ]
+    assert records[0]["event_id"] == "m12"
+    assert export_record_count([session], only="user-prompts") == (3, "prompt")
+    md = render_sessions_export([session], fmt="md", only="user-prompts")
+    assert "old summary detail" not in md and "internal event" not in md
+    assert md.count("Compare these files.") == 1 and "Message ID: `13`" in md
+    assert json.dumps(session) == original
+    assert json.loads(render_sessions_export([session])) == session
 
+
+def test_prompt_export_after_compaction_keeps_archived_questions(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, "sample", "cli")
+        seed_messages(db, "sample", {"role": "user", "content": "First question"},
+                      {"role": "assistant", "content": "First answer"})
+        db.messages.compact("sample", [NewMessage.from_live({
+            "role": "user", "content": f"{SUMMARY_PREFIX}\nEarlier work\n{_SUMMARY_END_MARKER}",
+            "_compressed_summary": True,
+        })], watermark=db.messages.active_watermark("sample"))
+        seed_messages(db, "sample", {"role": "user", "content": "Next question"})
+    before = (tmp_path / "state.db").read_bytes()
+    monkeypatch.setattr(sys, "argv", [
+        "hermes", "sessions", "export", "-", "--session-id", "sample", "--only", "user-prompts",
+    ])
+    main_mod.main()
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["text"] for row in records] == ["First question", "Next question"]
+    assert (tmp_path / "state.db").read_bytes() == before
+
+
+def test_sessions_export_cli_prompt_only_stdout(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     path = tmp_path / "state.db"
     with open_persistence(profile_scope(home=tmp_path)) as store:

@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Tuple
 
 from hermes_cli.timefmt import coerce_epoch
 from persistence.housekeeping.maintenance import SessionExport, SessionLineageExport
+from session_rules.turns import STEER_DISPLAY_KIND, steer_display_text, user_originated_turn_view
 from storage_limits import resolved_max_export_messages
 
 
@@ -88,12 +89,22 @@ def export_record_count(sessions: Iterable[dict[str, Any]], *, only: Optional[st
     return len(session_list), "session"
 
 
+def _user_prompt_views(session: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """A user-role row can carry a handoff, a prompt, or both."""
+    for message in _messages(session):
+        view = user_originated_turn_view(message)
+        if view is None:
+            continue
+        if message.get("display_kind") == STEER_DISPLAY_KIND and (steer := steer_display_text(message)):
+            view["content"] = steer
+        yield view
+
+
 def iter_user_prompt_records(sessions: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Yield one normalized record for each user-authored prompt."""
     for session in sessions:
         session_id = str(session.get("id") or session.get("session_id") or "")
-        prompts = [m for m in _messages(session) if m.get("role") == "user" and m.get("display_kind") != "hidden"]
-        for index, message in enumerate(prompts, start=1):
+        for index, message in enumerate(_user_prompt_views(session), start=1):
             record: dict[str, Any] = {
                 "session_id": session_id,
                 "index": index,

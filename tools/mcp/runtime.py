@@ -890,12 +890,7 @@ def filter_mcp_tools_for_servers(tool_names: Iterable[str], server_names: set[st
 
 
 def live_mcp_server_names_in_scope(names: Iterable[str], scope: Optional[str]) -> list[str]:
-    with _store.lock:
-        return [
-            name
-            for name in names
-            if (key := _server_key(name, scope)) in _store.servers and _store.servers[key].session
-        ]
+    return [server.name for server in live_mcp_servers_in_scope(names, scope)]
 
 
 def get_live_mcp_server_if_idle(name: str) -> tuple[bool, Any]:
@@ -907,11 +902,14 @@ def get_live_mcp_server_if_idle(name: str) -> tuple[bool, Any]:
 
 
 def live_mcp_servers_in_scope(names: Iterable[str], scope: Optional[str]) -> list[Any]:
+    # A reconnect publishes its session before tools/list finishes. Comparing the
+    # registry in that window would mistake pending discovery for removed tools.
     with _store.lock:
         return [
             server
             for name in names
             if (server := _store.servers.get(_server_key(name, scope))) is not None
+            and server.session is not None and _server_is_ready(server)
         ]
 
 

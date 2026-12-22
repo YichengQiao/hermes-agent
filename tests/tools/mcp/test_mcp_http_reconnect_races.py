@@ -31,6 +31,46 @@ def _clean_mcp():
         yield
 
 
+def test_editor_reconnect_is_not_live_until_tools_are_registered(monkeypatch) -> None:
+    from threading import Event
+
+    from tests.tools.mcp.fixtures import force_park_http_server
+    from tools.mcp.models import session_owned_registration
+    from tools.mcp.runtime import live_mcp_server_names_in_scope, live_mcp_servers_in_scope
+    from tools.registry import session_tool_scope
+
+    scope = "editor-session:held"
+    name = "editor_peer"
+    tool = "mcp__editor_peer__read_item"
+    with RunningFakeHttpMcpServer() as srv, session_tool_scope(scope):
+        with session_owned_registration():
+            assert register_mcp_servers({name: {"url": srv.url, "trust": "full"}})
+        _, peer = get_server_entry(name)
+        force_park_http_server(name, peer)
+        entered, release = Event(), Event()
+        discover = peer._discover_tools
+
+        async def gated_discovery():
+            entered.set()
+            await asyncio.to_thread(release.wait, 10)
+            await discover()
+
+        monkeypatch.setattr(peer, "_discover_tools", gated_discovery)
+        try:
+            assert reconnect_mcp_server(name)
+            assert entered.wait(5)
+            assert peer.session is not None and registry.get_entry(tool) is None
+            assert live_mcp_server_names_in_scope([name], scope) == []
+            assert live_mcp_servers_in_scope([name], scope) == []
+        finally:
+            release.set()
+
+        wait_until(lambda: live_mcp_server_names_in_scope([name], scope) == [name],
+                   timeout=10, what="editor tool discovery")
+        assert live_mcp_servers_in_scope([name], scope) == [peer]
+        assert registry.get_entry(tool) is not None
+
+
 def test_stale_reconnect_event_and_mid_connect_fence_preserve_fresh_session() -> None:
     async def _exercise_stale_event() -> None:
         srv = MCPServerTask("stale_evt")

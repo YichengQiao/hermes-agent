@@ -13,7 +13,6 @@ import ipaddress
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import time
@@ -70,13 +69,10 @@ def _fake_supervisor_registry(monkeypatch):
     return attached
 
 
-def _fake_cli(tmp_path, body):
-    """Write an executable fake browser-use CLI and return its path."""
-    script = tmp_path / "browser-use"
-    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return str(script)
-
+def _fake_cli(monkeypatch, body):
+    """Exercise the real stdin pipe and process boundary on Windows as well as POSIX."""
+    script = "import os, sys\ncode = sys.stdin.read()\n" + body
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable, "-c", script])
 
 
 class TestSubprocessEnvironment:
@@ -167,12 +163,11 @@ class TestToolSurfaceSwap:
 
 
 class TestVaultSupervisorAttach:
-    def test_exec_attaches_supervisor_to_the_browser_it_drives(self, tmp_path, monkeypatch, _fake_supervisor_registry):
+    def test_exec_attaches_supervisor_to_the_browser_it_drives(self, monkeypatch, _fake_supervisor_registry):
         """browser_vault_fill injects secrets only over the supervisor's CDP WebSocket. Without this attach the
         default (Browser Use) backend had no supervisor at all and every fill failed with supervisor_required."""
         monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho ok\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print("ok")')
         monkeypatch.setattr("browser.session_cdp.resolve_cdp_override", lambda url: url)
 
         result = json.loads(bu_cli.browser_exec("print(1)", task_id="t-vault"))
@@ -189,14 +184,16 @@ class TestBackendSwapRetargetsDaemons:
         from browser.session_lifecycle import cleanup_all_browsers
 
         # Like browser-harness: one daemon per BU_NAME latches its first endpoint; --reload stops it.
-        cli = _fake_cli(tmp_path, f'''
-latch="{tmp_path}/daemon-${{BU_NAME:-default}}"
-if [ "${{1:-}}" = "--reload" ]; then rm -f "$latch"; exit 0; fi
-cat > /dev/null
-[ -f "$latch" ] || echo "$BU_CDP_URL" > "$latch"
-cat "$latch"
-''')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, f"""
+from pathlib import Path
+latch = Path({str(tmp_path)!r}) / ("daemon-" + (os.getenv("BU_NAME") or "default"))
+if sys.argv[1:] == ["--reload"]:
+    latch.unlink(missing_ok=True)
+else:
+    if not latch.exists():
+        latch.write_text(os.environ["BU_CDP_URL"], encoding="utf-8")
+    print(latch.read_text(encoding="utf-8"))
+""")
         monkeypatch.setattr("browser.session_cdp.resolve_cdp_override", lambda url: url)
         drive = lambda **kw: json.loads(bu_cli.browser_exec("print(1)", task_id="t-swap", **kw))["output"].strip()
 
@@ -209,13 +206,12 @@ cat "$latch"
 
 
 class TestVaultEgressRedaction:
-    def test_exec_redacts_registered_vault_secret_from_stdout_and_stderr(self, tmp_path, monkeypatch):
+    def test_exec_redacts_registered_vault_secret_from_stdout_and_stderr(self, monkeypatch):
         """A browser_exec page read must not return a vault-filled value to model history."""
         from agent import redact
 
         secret = "vault-filled-password-112693"
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "stdout={secret}"\necho "stderr={secret}" >&2\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, f'print("stdout={secret}"); print("stderr={secret}", file=sys.stderr)')
         redact.register_vault_redaction_value(secret)
         try:
             result = json.loads(bu_cli.browser_exec("print(1)"))
@@ -262,21 +258,19 @@ class TestLegacyCloudMigration:
         assert bu_cli.is_legacy_browser_use_cloud_config({}) is True
 
 
-    def test_migrated_config_gets_bu_autospawn(self, tmp_path, monkeypatch):
+    def test_migrated_config_gets_bu_autospawn(self, monkeypatch):
         monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: self._LEGACY)
         monkeypatch.setenv("BROWSER_USE_API_KEY", "bu-key")
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "autospawn:$BU_AUTOSPAWN"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print("autospawn:" + os.getenv("BU_AUTOSPAWN", ""))')
         result = json.loads(bu_cli.browser_exec("print(1)"))
         assert "autospawn:1" in result["output"]
 
-    def test_non_legacy_config_does_not_set_bu_autospawn(self, tmp_path, monkeypatch):
+    def test_non_legacy_config_does_not_set_bu_autospawn(self, monkeypatch):
         monkeypatch.setattr(
             "hermes_cli.config_effective.load_user_config_effective",
             lambda: {"browser": {}},
         )
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "autospawn:[$BU_AUTOSPAWN]"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print("autospawn:[" + os.getenv("BU_AUTOSPAWN", "") + "]")')
         result = json.loads(bu_cli.browser_exec("print(1)"))
         assert "autospawn:[]" in result["output"]
 
@@ -379,7 +373,7 @@ class TestBackendCdpResolution:
         err = bu_cli._resolve_backend_cdp(self._env(), "t1")
         assert err and "no" in err.lower() and "CDP" in err
 
-    def test_named_session_composes_with_provider_backend(self, tmp_path, monkeypatch):
+    def test_named_session_composes_with_provider_backend(self, monkeypatch):
         """session=<name> composes with a configured provider backend: the
         name keys its OWN provider browser (bu-named-<name>), so concurrent
         named sessions never share one browser (#86894)."""
@@ -393,8 +387,7 @@ class TestBackendCdpResolution:
         monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
         monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: object())
         monkeypatch.setattr(bs, "get_session_info", fake_session_info)
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "bu:$BU_NAME ws:$BU_CDP_WS"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print("bu:" + os.environ["BU_NAME"] + " ws:" + os.environ["BU_CDP_WS"])')
         result = json.loads(bu_cli.browser_exec("print(1)", session="r7k2"))
         assert result["success"] is True
         assert seen == ["bu-named-r7k2"]
@@ -522,7 +515,7 @@ class TestOwnTabPreamble:
     """Named sessions on SHARED browsers (a /browser connect CDP override) get the own-tab preamble
     prepended; private per-name browsers (packaged Chromium, provider) and unnamed sessions do not."""
 
-    def _run(self, tmp_path, monkeypatch, *, session="", private=False, provider=False, shared_cdp=""):
+    def _run(self, monkeypatch, *, session="", private=False, provider=False, shared_cdp=""):
 
         monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: shared_cdp)
         if provider:
@@ -534,35 +527,34 @@ class TestOwnTabPreamble:
         else:
             monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: None)
         # fake CLI echoes stdin back so we can inspect what code was sent
-        cli = _fake_cli(tmp_path, "cat\n")
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, "sys.stdout.write(code)")
         return json.loads(bu_cli.browser_exec("print('payload')", session=session))
 
-    def test_named_shared_browser_gets_preamble(self, tmp_path, monkeypatch):
-        result = self._run(tmp_path, monkeypatch, session="r7k2", shared_cdp="http://127.0.0.1:9222")
+    def test_named_shared_browser_gets_preamble(self, monkeypatch):
+        result = self._run(monkeypatch, session="r7k2", shared_cdp="http://127.0.0.1:9222")
         assert result["success"] is True
         assert "_hermes_ensure_own_tab" in result["output"]
         # model code still present, after the preamble
         assert result["output"].index("_hermes_ensure_own_tab") < result["output"].index("print('payload')")
 
-    def test_named_packaged_chromium_skips_preamble(self, tmp_path, monkeypatch):
+    def test_named_packaged_chromium_skips_preamble(self, monkeypatch):
         """Each named session launches its own packaged Chromium — nothing to share a tab with."""
-        result = self._run(tmp_path, monkeypatch, session="r7k2")
+        result = self._run(monkeypatch, session="r7k2")
         assert result["success"] is True
         assert "_hermes_ensure_own_tab" not in result["output"]
 
-    def test_unnamed_session_gets_no_preamble(self, tmp_path, monkeypatch):
-        result = self._run(tmp_path, monkeypatch, session="")
+    def test_unnamed_session_gets_no_preamble(self, monkeypatch):
+        result = self._run(monkeypatch, session="")
         assert result["success"] is True
         assert "_hermes_ensure_own_tab" not in result["output"]
 
-    def test_named_provider_browser_skips_preamble(self, tmp_path, monkeypatch):
+    def test_named_provider_browser_skips_preamble(self, monkeypatch):
         """Per-name provider browsers are private — preamble would leak a tab."""
-        result = self._run(tmp_path, monkeypatch, session="r7k2", provider=True)
+        result = self._run(monkeypatch, session="r7k2", provider=True)
         assert result["success"] is True
         assert "_hermes_ensure_own_tab" not in result["output"]
 
-    def test_sentinel_never_reaches_subprocess_env(self, tmp_path, monkeypatch):
+    def test_sentinel_never_reaches_subprocess_env(self, monkeypatch):
 
         monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
         monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: object())
@@ -570,8 +562,7 @@ class TestOwnTabPreamble:
             bs, "get_session_info",
             lambda key: {"cdp_url": "wss://browser.example/cdp/" + key},
         )
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "sentinel:${_HERMES_BU_PRIVATE_BROWSER:-unset}"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print("sentinel:" + os.getenv("_HERMES_BU_PRIVATE_BROWSER", "unset"))')
         result = json.loads(bu_cli.browser_exec("print(1)", session="r7k2"))
         assert "sentinel:unset" in result["output"]
 
@@ -666,8 +657,7 @@ class TestNativeScreenshots:
 
     def test_vision_model_gets_multimodal_envelope(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, f"print({shot!r})")
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: True
         )
@@ -680,21 +670,19 @@ class TestNativeScreenshots:
         kinds = [part["type"] for part in result["content"]]
         assert kinds == ["text", "image_url"]
         assert result["meta"]["screenshot_path"] == shot
-        assert shot in result["text_summary"]
+        assert json.loads(result["text_summary"])["screenshot_path"] == shot
 
     def test_text_only_model_gets_plain_result_with_path(self, tmp_path, monkeypatch):
         shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, f"print({shot!r})")
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: False
         )
         result = json.loads(bu_cli.browser_exec("print(capture_screenshot())"))
         assert result["screenshot_path"] == shot
 
-    def test_no_screenshot_keeps_string_result(self, tmp_path, monkeypatch):
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "no images here"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+    def test_no_screenshot_keeps_string_result(self, monkeypatch):
+        _fake_cli(monkeypatch, 'print("no images here")')
         result = json.loads(bu_cli.browser_exec("print(1)"))
         assert "screenshot_path" not in result
 
@@ -799,32 +787,28 @@ class TestBrowserExec:
         result = json.loads(bu_cli.browser_exec("   "))
         assert "error" in result
 
-    def test_code_piped_on_stdin(self, tmp_path, monkeypatch):
-        cli = _fake_cli(tmp_path, 'code=$(cat)\necho "got:$code"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+    def test_code_piped_on_stdin(self, monkeypatch):
+        _fake_cli(monkeypatch, 'print("got:" + code)')
         result = json.loads(bu_cli.browser_exec('print("hi")'))
         assert result["success"] is True
         assert result["exit_code"] == 0
         assert 'got:print("hi")' in result["output"]
         assert "session" not in result
 
-    def test_session_sets_bu_name(self, tmp_path, monkeypatch):
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "bu:$BU_NAME"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+    def test_session_sets_bu_name(self, monkeypatch):
+        _fake_cli(monkeypatch, 'print("bu:" + os.environ["BU_NAME"])')
         result = json.loads(bu_cli.browser_exec("print(1)", session="r7k2"))
         assert "bu:r7k2" in result["output"]
         assert result["session"] == "r7k2"
 
-    def test_invalid_session_name_rejected(self, monkeypatch, tmp_path):
-        cli = _fake_cli(tmp_path, "cat > /dev/null\n")
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+    def test_invalid_session_name_rejected(self, monkeypatch):
+        _fake_cli(monkeypatch, "pass")
         result = json.loads(bu_cli.browser_exec("print(1)", session="bad name!"))
         assert "error" in result
         assert "session" in result["error"].lower()
 
-    def test_nonzero_exit_reports_failure_and_stderr(self, tmp_path, monkeypatch):
-        cli = _fake_cli(tmp_path, 'cat > /dev/null\necho "boom" >&2\nexit 3\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+    def test_nonzero_exit_reports_failure_and_stderr(self, monkeypatch):
+        _fake_cli(monkeypatch, 'print("boom", file=sys.stderr); sys.exit(3)')
         result = json.loads(bu_cli.browser_exec("print(1)"))
         assert result["success"] is False
         assert result["exit_code"] == 3
@@ -923,7 +907,7 @@ class TestLightpandaBackendResolution:
 
 
 class TestLightpandaPreamble:
-    def test_lightpanda_session_skips_own_tab_preamble(self, tmp_path, monkeypatch):
+    def test_lightpanda_session_skips_own_tab_preamble(self, monkeypatch):
         """A Lightpanda process is private to its session: no sibling daemon
         to collide with, and Target.createTarget would fail anyway
         (lightpanda-io/browser#1962)."""
@@ -934,8 +918,7 @@ class TestLightpandaPreamble:
         monkeypatch.setattr(
             bs, "get_session_info", lambda key: {"cdp_url": "http://127.0.0.1:43111"}
         )
-        cli = _fake_cli(tmp_path, "cat\n")
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, "sys.stdout.write(code)")
         result = json.loads(bu_cli.browser_exec("print('payload')", session="r7k2"))
         assert result["success"] is True
         assert "_hermes_ensure_own_tab" not in result["output"]
@@ -1015,20 +998,16 @@ class TestTimeoutProcessGroupKill:
     blocked forever, and the wedged call's activity heartbeat pins the session at
     "now" in the sidebar indefinitely."""
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+    @pytest.mark.platforms("posix")
     def test_timeout_kills_grandchild_and_returns_promptly(self, tmp_path, monkeypatch):
         """A grandchild that outlives the direct child and holds the inherited stdout
         pipe must not keep browser_exec blocked past the timeout (it wedged permanently
         before the group kill)."""
         monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", dict)
         pid_file = tmp_path / "grandchild.pid"
-        cli = _fake_cli(tmp_path, (
-            "cat > /dev/null\n"
-            "sleep 60 &\n"
-            "echo $! > \"" + str(pid_file) + "\"\n"
-            "sleep 60\n"
-        ))
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        # This POSIX-only test needs a grandchild holding the same pipe.
+        script = 'cat >/dev/null; sleep 60 & echo $! > "$1"; sleep 60'
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["/bin/sh", "-c", script, "browser-use", str(pid_file)])
         monkeypatch.setattr(bu_cli, "_MIN_TIMEOUT_S", 1)
 
         start = time.time()
@@ -1069,7 +1048,7 @@ class TestExecHybridPrivateUrlRouting:
     LAN = "http://192.168.0.1:9120/login"
 
     @pytest.fixture(autouse=True)
-    def _cloud_with_hybrid(self, monkeypatch, tmp_path):
+    def _cloud_with_hybrid(self, monkeypatch):
         monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "")
         monkeypatch.setattr("browser.session_cdp.get_cdp_override_raw", lambda: "")
         monkeypatch.setattr(bs_cloud, "get_cloud_provider", lambda: object())
@@ -1085,8 +1064,7 @@ class TestExecHybridPrivateUrlRouting:
             self.cloud_keys.append(key)
             return {"cdp_url": "wss://cloud.example/x"}
         monkeypatch.setattr(bs, "get_session_info", session_info)
-        cli = _fake_cli(tmp_path, 'cat >/dev/null; printf "%s" "${BU_NAME:-default}"\n')
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        _fake_cli(monkeypatch, 'print(os.getenv("BU_NAME") or "default", end="")')
         # Public hostnames (example.com) resolve to a public address from a fixture: the SSRF
         # guard refuses a name it cannot resolve, so these cases followed the host's resolver.
         self._dns(monkeypatch, "93.184.216.34", "93.184.216.34")
@@ -1175,8 +1153,7 @@ class TestBrowserExecApprovalGate:
         monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
         monkeypatch.setattr("browser.session_cdp.resolve_cdp_override", lambda url: url)
         # Like browser-harness: the CLI exec()s whatever Python arrives on stdin, on this host.
-        cli = _fake_cli(tmp_path, f"exec \"{sys.executable}\" -c 'import sys; exec(sys.stdin.read())'\n")
-        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [sys.executable, "-"])
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         (workspace / "agent_helpers.py").write_text("HELPERS_RUN_TOO = 1\n", encoding="utf-8")

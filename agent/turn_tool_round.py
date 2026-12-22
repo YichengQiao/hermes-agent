@@ -46,6 +46,14 @@ class ToolRoundVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+def _record_child_tool_round(agent: Any, messages: list, start: int) -> None:
+    """Capture only this batch, including mixed-batch errors, before compaction can remove it."""
+    trace = getattr(agent, "_delegate_tool_trace", None)
+    if isinstance(trace, list):
+        from agent.subagents.child_run import _build_tool_trace
+        trace.extend(_build_tool_trace(messages[start:]))
+
+
 def run_tool_round(
     agent: Any, *, assistant_message: Any, finish_reason: Any, messages: Any,
     conversation_history: Any, api_call_count: Any, effective_task_id: Any, user_message: Any,
@@ -114,6 +122,7 @@ def run_tool_round(
     assistant_msg, duplicate_previous_interim = stage_tool_call_message(
         agent, assistant_message=assistant_message, finish_reason=finish_reason, messages=messages
     )
+    round_start = len(messages)
     append_message(messages, assistant_msg)
 
     # Mixed batch: error-result invalid calls and drop them from execution.
@@ -181,6 +190,7 @@ def run_tool_round(
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
+    _record_child_tool_round(agent, messages, round_start)
 
     if getattr(agent, "_incremental_persistence_failed", False):
         # Tool result (or its dispatch record) could not be made canonical: never send the in-memory

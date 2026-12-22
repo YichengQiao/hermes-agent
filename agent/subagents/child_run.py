@@ -750,6 +750,16 @@ def _build_tool_trace(messages: Any) -> list[dict[str, Any]]:
                 tool_trace[-1].update(result_meta)  # no tool_call_id: pair with the latest call
     return tool_trace
 
+def _child_tool_trace(child: Any, result: dict[str, Any]) -> list[dict[str, Any]]:
+    trace = getattr(child, "_delegate_tool_trace", None)
+    if isinstance(trace, list) and trace:
+        # A continuation's previous calls aren't dispatched again.
+        prior = getattr(child, "_delegate_continue_history", None)
+        return _build_tool_trace(prior) + trace if prior else trace
+    # Runtimes without live tool rounds supply their calls in the final transcript.
+    return _build_tool_trace(result.get("messages"))
+
+
 def _check_receipts(child: Any, result: dict[str, Any]) -> dict[str, Any]:
     """``{"checks": ...}``: what the child ran and how it ended, from its tool results rather than its summary.
     A transcript this cannot read costs the receipt, never the child's result."""
@@ -836,7 +846,7 @@ def _build_result_entry(
             "input": _num(getattr(child, "session_prompt_tokens", 0)),
             "output": _num(getattr(child, "session_completion_tokens", 0)),
         },
-        "tool_trace": _build_tool_trace(result.get("messages") or []),
+        "tool_trace": _child_tool_trace(child, result),
         # Captured before the finally block calls child.close() so the parent thread can fire subagent_stop with the
         # correct role; stripped before the dict is serialised back to the model (as is _child_cost_usd, folded into
         # the parent's session cost by the aggregator).
@@ -1142,6 +1152,9 @@ class _ChildRun:
         # it, so the rebuilt child keeps the cache breakpoint its first run wrote.
         _history = getattr(child, "_delegate_continue_history", None)
         resume = {"conversation_history": _history} if isinstance(_history, list) else {}
+        # The schema correction, if any, runs on the same child. Only retain the bounded
+        # metadata from each live round, never the transcript or its result bodies.
+        child._delegate_tool_trace = []
         from agent.subagents.progress import child_task_message
         _brief = child_task_message(self.goal, getattr(child, "_delegate_context", None))
         task_text = self.goal if resume else _brief

@@ -3450,19 +3450,19 @@ def _commit_compaction(
     commit_started_at = time.monotonic()
     split_status = "not_applicable"
     old_session_id: Optional[str] = None  # bound only once rotation begins
+    # Memory-only forks also replay this transcript. Strip archive tags and check growth before
+    # branching on storage. Track tagged rows by identity because salvage can drop rows.
+    _tail_tagged_ids = {id(m) for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None)}
+    original_messages = messages_before_compression if messages_before_compression is not None else messages
+    salvaged, _refused_sp = _salvage_or_refuse_grown_transcript(
+        agent, original_messages, compressed, system_message=system_message, attempt=attempt,
+    )
+    if salvaged is None:
+        return _CommitOutcome(compressed=messages, refused_prompt=_refused_sp, commit_started_at=commit_started_at)
+    compressed = salvaged
     if agent._session_db:
         split_status = "pending"
         try:
-            # Pop _compaction_tail tags before the size estimate / rotation: they must not
-            # inflate anti-growth or reach the provider. Track ids: salvage may subset list.
-            _tail_tagged_ids = {id(m) for m in compressed if isinstance(m, dict) and m.pop("_compaction_tail", None)}
-            original_messages = messages_before_compression if messages_before_compression is not None else messages
-            salvaged, _refused_sp = _salvage_or_refuse_grown_transcript(
-                agent, original_messages, compressed, system_message=system_message, attempt=attempt,
-            )
-            if salvaged is None:
-                return _CommitOutcome(compressed=messages, refused_prompt=_refused_sp, commit_started_at=commit_started_at)
-            compressed = salvaged
             # Publish memory only after every refusal gate, from the immutable pre-compression snapshot.
             # The engine's session-end reset nulls the in-flight attempt telemetry the success emit
             # still needs (#118580), so hold it across the call.

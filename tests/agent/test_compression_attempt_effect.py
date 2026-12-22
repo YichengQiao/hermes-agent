@@ -95,6 +95,32 @@ def shared_metric_rows(monkeypatch):
     return rows
 
 
+def test_memory_only_compaction_refuses_a_summary_that_would_grow(caplog):
+    agent = _Agent(_compressor())
+    messages = [{**message, "content": message["content"][:80]} for message in _messages()]
+    original = [dict(message) for message in messages]
+    with patch.object(agent.context_compressor, "_generate_summary", return_value="oversized " * 600) as summary, \
+            caplog.at_level(logging.INFO, logger="agent.conversation_compression"):
+        returned, _ = compress_context(agent, messages, "system prompt", approx_tokens=80_000, trigger="pre_api")
+
+    summary.assert_called_once()
+    [record] = _attempt_records(caplog)
+    assert (record["commit_status"], record["failure_class"]) == ("aborted", "would_grow"), record
+    assert returned == messages == original
+    assert agent.context_compressor._last_compress_refused_would_grow
+
+
+def test_memory_only_compaction_drops_internal_tail_markers():
+    agent = _Agent(_compressor())
+    messages = _messages()
+    with patch.object(agent.context_compressor, "_generate_summary", return_value="short summary"):
+        returned, _ = compress_context(agent, messages, "system prompt", approx_tokens=80_000, trigger="pre_api")
+
+    assert len(returned) < len(messages)
+    assert returned[-1]["content"] == messages[-1]["content"]
+    assert all("_compaction_tail" not in message for message in returned)
+
+
 def test_committed_summary_records_trigger_effect_and_method_without_content(caplog, shared_metric_rows):
     agent = _Agent(_compressor())
 

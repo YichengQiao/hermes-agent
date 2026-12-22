@@ -1,9 +1,11 @@
 """Connector file inputs and outputs: the model passes local paths, the agent stages them through the
 tool gateway and storage, and files a tool returns are saved under the profile's downloads folder."""
 
+import hashlib
 import json
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
 import httpx
@@ -249,6 +251,63 @@ def test_a_second_download_of_the_same_name_never_overwrites_the_first():
     paths = [Path(first), *(Path(item["path"]) for item in pair)]
     assert len(set(paths)) == 3
     assert [path.read_bytes() for path in paths] == [b"one", b"two", b"two"]
+
+
+def test_automatic_downloads_suffix_equivalent_spellings_and_keep_remote_names():
+    names = ["보고서.zip", unicodedata.normalize("NFD", "보고서.zip")]
+    outputs = [{"name": name, "mimetype": "application/zip", "url": DOWNLOAD_URL} for name in names]
+    gateway = Gateway(data=[{"hermes_file": 0}, {"hermes_file": 1}], delivered=outputs)
+    saved = _execute(gateway, Storage(content=b"archive"), {"id": "1"})["response"]
+
+    assert [item["name"] for item in saved] == names
+    paths = [Path(item["path"]) for item in saved]
+    assert paths[0].name.endswith("-보고서.zip")
+    assert paths[1].name.endswith("-보고서-1.zip")
+    assert [path.read_bytes() for path in paths] == [b"archive", b"archive"]
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_pull_normalizes_the_local_path_without_changing_the_manifest(tmp_path, directory):
+    from tools.connectors.gateway import downloads, wire
+    from tools.connectors.gateway.file_paths import Location
+
+    expected = "résumé/보고서.pdf" if directory else "보고서.pdf"
+    raw = unicodedata.normalize("NFD", expected)
+    data = b"report"
+    item = wire.DeliveredFile(name=raw.split("/")[-1], path=raw if directory else None,
+                              mimetype="application/pdf", size=len(data), url=DOWNLOAD_URL,
+                              sha256=hashlib.sha256(data).hexdigest())
+    dest = tmp_path / "out"
+    target = downloads.Destination(Location(str(dest), dest), "directory" if directory else "file")
+    receipt = downloads.pull(_client(Gateway(), Storage(data)), [item], target)
+    assert (dest / expected).read_bytes() == data
+    assert receipt["tree"] == expected.replace("/", "/\n  ")
+    assert (item.path if directory else item.name) == raw
+
+
+def test_download_composes_before_the_utf8_filename_limit():
+    from tools.connectors.gateway import downloads, wire
+
+    name = "한" * 45 + ".zip"
+    item = wire.DeliveredFile(name=unicodedata.normalize("NFD", name), mimetype="application/zip", url=DOWNLOAD_URL)
+    assert downloads._names([item], directory=False, automatic=False) == [name]
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_explicit_download_rejects_normalized_collisions_before_fetch(tmp_path, directory):
+    from tools.connectors.gateway import downloads, wire
+    from tools.connectors.gateway.errors import ToolGatewayError
+    from tools.connectors.gateway.file_paths import Location
+
+    names = ["café.txt", "cafe\u0301.txt"]
+    items = [wire.DeliveredFile(name=name, path=f"docs/{name}", mimetype="text/plain", url=DOWNLOAD_URL,
+                                size=1, sha256="0" * 64) for name in names]
+    dest, storage = tmp_path / "out", Storage()
+    target = downloads.Destination(Location(str(dest), dest), "directory" if directory else "file")
+    with pytest.raises(ToolGatewayError, match="Conflicting file paths") as exc:
+        downloads.pull(_client(Gateway(), storage), items, target)
+    assert exc.value.code == "FILE_NOT_ALLOWED"
+    assert not storage.requests and not dest.exists()
 
 
 def test_a_failed_download_keeps_the_result_and_names_the_file_error():

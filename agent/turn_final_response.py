@@ -63,6 +63,7 @@ class FinalResponseVerdict:
     _pending_verification_response_previewed: Any
     api_call_count: int
     result: Optional[dict[str, Any]] = None
+    resumed_dropped_stream: bool = False
 
 
 def _bare_marker_after_reply(agent: Any, final_response: Any, *, truncated_parts: Any = None,
@@ -194,7 +195,8 @@ def finish_text_response(
         _CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE, _DROPPED_TOOLCALL_NUDGE_CONTENT,
     )
 
-    def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> FinalResponseVerdict:
+    def _verdict(action: str, result: Optional[dict[str, Any]] = None, *,
+                 resumed_dropped_stream: bool = False) -> FinalResponseVerdict:
         return FinalResponseVerdict(
             action=action, active_system_prompt=active_system_prompt, final_response=final_response,
             _turn_exit_reason=_turn_exit_reason,
@@ -205,7 +207,7 @@ def finish_text_response(
             _pending_verification_response=_pending_verification_response,
             _pending_verification_response_previewed=_pending_verification_response_previewed,
             api_call_count=api_call_count,
-            result=result,
+            result=result, resumed_dropped_stream=resumed_dropped_stream,
         )
 
     _promoted = _promoted_reasoning_answer(agent, assistant_message, finish_reason, messages, api_call_count)
@@ -342,6 +344,9 @@ def finish_text_response(
     codex_ack_continuations = 0
 
     final_response, _joined = _absorb_continuation_fragments(final_response, truncated_response_parts, messages)
+    # Both a dropped stream and an ordinary length cap can finish with stop. Only the
+    # fragment list still distinguishes them, and a later fragment may be a normal cap.
+    resumed_dropped_stream = _joined and any(is_stub for _, is_stub in truncated_response_parts)
     if _joined:
         truncated_response_parts, length_continue_retries = [], 0
 
@@ -460,4 +465,4 @@ def finish_text_response(
     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
     if not agent.quiet_mode:
         agent._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
-    return _verdict("break")
+    return _verdict("break", resumed_dropped_stream=resumed_dropped_stream)

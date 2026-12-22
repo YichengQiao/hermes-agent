@@ -1463,11 +1463,9 @@ def _preflight_timeout_result(agent, exc, conversation_history) -> dict[str, Any
 class _LoopState:
     """Every local the turn loop threads through the phase helpers in ``agent/turn_*.py``.
 
-    Helpers take the loop locals they need as keyword arguments named like these fields and
-    return a verdict whose non-``action``/``result`` fields carry the same names;
-    :func:`_run_phase` passes and copies them back by name, so a new helper input/output
-    needs a field here and nothing else. Per-iteration slots are rebound by the phases
-    before any later phase reads them, exactly as the former inline locals were."""
+    :func:`_run_phase` passes fields to helpers by keyword and copies verdict fields
+    (except ``action`` and ``result``) back by name. Declare new phase inputs and outputs
+    here. Each phase rebinds its per-iteration slots before a later phase reads them."""
 
     # Fixed for the turn.
     user_message: Any
@@ -1503,6 +1501,7 @@ class _LoopState:
     _outer_error_count: int = 0  # outer-loop exceptions this turn (#92450), see _MAX_OUTER_LOOP_ERRORS
     truncated_tool_call_retries: int = 0
     truncated_response_parts: list[tuple[str, bool]] = field(default_factory=list)
+    resumed_dropped_stream: bool = False
     compression_attempts: int = 0
     _last_preflight_pressure: Optional[int] = None
     # A provider overflow outweighs the rough-estimate calibration that defers preflight after

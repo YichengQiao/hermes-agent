@@ -464,16 +464,53 @@ def test_run_conversation_partial_stream_recovery_surfaces_explanation():
 
     with (
         patch.object(agent, "_interruptible_api_call", side_effect=_fake_api_call),
+        patch("agent.turn_finalizer._micro_compact_after_turn") as compact,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
     ):
         result = agent.run_conversation("do something")
 
+    compact.assert_not_called()
     assert result["turn_exit_reason"] == "partial_stream_recovery"
     assert result["final_response"].startswith(recovered)
     assert "No reply:" in result["final_response"]
     assert result["response_previewed"] is False
+
+
+@pytest.mark.parametrize("first,compact_now", [("drop", False), ("drop_then_length", False), ("length", True)])
+def test_post_turn_compaction_after_continuation(first, compact_now):
+    """A successful continuation ends in stop for both a dropped stream and an output cap."""
+    from agent.chat_completion_helpers import _build_partial_stream_stub
+
+    agent = _make_agent()
+    start = "The current process is running"
+    if first == "length":
+        fragment = _mock_response(start, finish_reason="length")
+    else:
+        fragment = _build_partial_stream_stub("assistant", start, None, agent.model, None, clean_eof=True)
+    responses = [fragment]
+    if first == "drop_then_length":
+        responses.append(_mock_response(" on this machine", finish_reason="length"))
+    responses.extend([_mock_response(" and is ready."), _mock_response("Next answer.")])
+
+    with (
+        patch.object(agent, "_interruptible_api_call", side_effect=responses),
+        patch.object(agent, "_persist_session") as save,
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+        patch.object(agent.context_compressor, "_micro_compact_enabled", True),
+        patch.object(agent.context_compressor, "_micro_compact", side_effect=lambda messages, **kw: messages) as compact,
+    ):
+        result = agent.run_conversation("Check the process")
+        assert result["turn_exit_reason"] == "text_response(finish_reason=stop)"
+        assert result["final_response"].startswith(start)
+        assert result["final_response"].endswith("and is ready.")
+        assert save.call_args.args[0][-1]["content"].endswith("and is ready.")
+        assert compact.call_count == int(compact_now)
+        compact.reset_mock()
+        agent.run_conversation("And now?", conversation_history=result["messages"])
+        compact.assert_called_once()
 
 
 def test_classify_persistence_error_quarantined_handle_is_corrupt() -> None:

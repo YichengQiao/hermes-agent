@@ -168,6 +168,19 @@ def test_a_ticketed_steer_stays_out_of_the_leftover_follow_up():
     assert _run(agent)["pending_steer"] == "typed /steer"
 
 
+def test_late_stream_recovery_persists_without_post_turn_compaction():
+    agent = _StubAgent(raise_in=[])
+    agent._current_streamed_assistant_text = "The stream ended here."
+    with (
+        patch.object(agent, "_persist_session") as save,
+        patch("agent.turn_finalizer._micro_compact_after_turn") as compact,
+    ):
+        result = _run(agent, final_response="", api_call_count=1)
+    assert result["final_response"].startswith("The stream ended here.")
+    assert save.call_args.args[0][-1]["content"] == "The stream ended here."
+    compact.assert_not_called()
+
+
 def test_clean_turn_has_no_cleanup_errors_key():
     agent = _StubAgent(raise_in=())
     result = _run(agent)

@@ -4,7 +4,9 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -44,7 +46,17 @@ def scan(path: Path, mode: wire.FileMode) -> UploadScan:
         if source.is_relative_to(downloads.resolve()) or not any(
                 source.is_relative_to(root.expanduser().resolve()) for root in _media_delivery_allowed_roots()):
             raise ToolGatewayError("File is outside the allowed upload folders.", code="FILE_NOT_ALLOWED")
-    return scan_outbound_directory(path) if mode == "directory" else scan_outbound_file(path)
+    result = scan_outbound_directory(path) if mode == "directory" else scan_outbound_file(path)
+    if all(unicodedata.is_normalized("NFC", item.path) for item in result.files):
+        return result
+    # Only the manifest spelling changes. UploadFile.open still checks the
+    # original on-disk path and identity, including on a connected device.
+    files = [replace(item, path=unicodedata.normalize("NFC", item.path)) for item in result.files]
+    # A device scans again for upload without going through stage(). Reject
+    # aliases before building the path-to-file map on either pass.
+    check_tree_paths([item.path for item in files])
+    files.sort(key=lambda item: item.path.encode())
+    return replace(result, files=tuple(files))
 
 
 def entries(result: UploadScan) -> list[wire.StageEntry]:

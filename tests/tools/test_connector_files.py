@@ -155,6 +155,51 @@ def test_a_local_path_is_staged_put_to_storage_and_sent_as_the_descriptor(tmp_pa
     assert put.headers["content-type"] == "application/pdf" and "authorization" not in put.headers
 
 
+def test_upload_stages_nfc_but_opens_the_original_spelling(tmp_path):
+    name = "보고서.pdf"
+    path = _pdf(tmp_path / unicodedata.normalize("NFD", name))
+    gateway, storage = Gateway(), Storage()
+    entry = _execute(gateway, storage, {"attachment": str(path)})
+
+    assert entry["response"] == {"sent": True}
+    assert gateway.requests[1]["json"]["files"][0]["path"] == name
+    assert gateway.requests[2]["json"]["filename"] == name
+    assert storage.requests[0].content == path.read_bytes()
+
+
+def test_device_directory_rescan_matches_the_staged_nfc_path(tmp_path, monkeypatch):
+    from tools.connectors.gateway import device_transfer
+
+    root = tmp_path / "local"
+    name = "résumé/보고서.pdf"
+    path = _pdf(root / unicodedata.normalize("NFD", name))
+    _pdf(root / "rz.pdf")  # sorts after decomposed "re", before composed "ré"
+    request = {"path": str(root), "mode": "directory"}
+    scanned = device_transfer.transfer({**request, "operation": "scan"})
+    assert [item["path"] for item in scanned["files"]] == ["rz.pdf", name]
+    item = scanned["files"][1]
+    storage = Storage()
+    monkeypatch.setattr(device_transfer, "ConnectorClient", lambda: _client(Gateway(), storage))
+    upload = {"path": name, "sha256": item["sha256"], "uploadUrl": UPLOAD_URL, "headers": {}}
+    device_transfer.transfer({**request, "operation": "upload", "uploads": [upload]})
+    assert storage.requests[0].content == path.read_bytes()
+
+
+def test_scan_refuses_ambiguous_normalized_uploads_even_on_device_rescan(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tools.connectors.gateway import file_storage
+    from tools.connectors.gateway.errors import ToolGatewayError
+
+    # A normalizing filesystem may be unable to create the pair. Use two distinct scanned files.
+    _pdf(tmp_path / "one.pdf", b"%PDF-one")
+    _pdf(tmp_path / "two.pdf", b"%PDF-two")
+    raw = file_storage.scan_outbound_directory(tmp_path)
+    pair = tuple(replace(item, path=name) for item, name in zip(raw.files, ["café.pdf", "cafe\u0301.pdf"], strict=True))
+    monkeypatch.setattr(file_storage, "scan_outbound_directory", lambda path: replace(raw, files=pair))
+    with pytest.raises(ToolGatewayError, match="Conflicting file paths"):
+        file_storage.scan(tmp_path, "directory")
+
+
 def test_parallel_uploads_keep_the_calling_profile(tmp_path):
     from threading import Barrier
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override

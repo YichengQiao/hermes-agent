@@ -329,6 +329,7 @@ function fakeChild({ code = 0, signal = null, stdout = '', stderr = '', errorEve
       child.stderr.emit('data', Buffer.from(stderr))
     }
 
+    child.signalCode = signal
     child.emit('close', signal ? null : code, signal)
   })
 
@@ -763,14 +764,37 @@ test('exec() does not classify a signal death with empty stderr as unreachable',
   )
 })
 
-test('forward() does not classify a signal death with empty stderr as unreachable', async () => {
+test.each([true, false])('forward() preserves a signal with empty stderr (mux=%s)', async mux => {
   const spawnFn = scriptedSpawn([{ signal: 'SIGPIPE', stderr: '' }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux, controlDir: '/tmp/d' })
 
   await assert.rejects(
     () => conn.forward(5000, 6000),
     (err: any) => assertSignalDeathNotUnreachable(err, 'SIGPIPE')
   )
+})
+
+test('no-mux: a tunnel killed after an auth error keeps both the verdict and the signal', async () => {
+  const spawnFn = () => {
+    const child = new EventEmitter() as any
+    child.stderr = new EventEmitter()
+    process.nextTick(() => {
+      child.stderr.emit('data', Buffer.from('Permission denied (publickey).'))
+      child.signalCode = 'SIGTERM'
+      child.emit('exit', null, child.signalCode)
+      child.emit('close', null, child.signalCode)
+    })
+
+    return child
+  }
+  const conn = new SshConnection({ host: 'box' }, { spawnFn, mux: false })
+
+  await assert.rejects(conn.forward(5000, 6000), (err: any) => {
+    assert.equal(err.kind, SSH_ERROR.AUTH_FAILED)
+    assert.equal(err.signal, 'SIGTERM')
+
+    return true
+  })
 })
 
 test('close() does not report a signal-killed -O exit with empty stderr as unreachable', async () => {
@@ -977,9 +1001,10 @@ test('no-mux: tunnel death after readiness triggers a bounded restart, then unhe
     return child
   }
 
+  const logs: string[] = []
   const conn = new SshConnection(
     { host: 'box' },
-    { spawnFn, mux: false, tunnelRestartLimit: 1, tunnelRestartDelayMs: 5 }
+    { spawnFn, mux: false, tunnelRestartLimit: 1, tunnelRestartDelayMs: 5, rememberLog: line => logs.push(line) }
   )
 
   await conn.open()
@@ -989,8 +1014,10 @@ test('no-mux: tunnel death after readiness triggers a bounded restart, then unhe
   // First death after readiness: a restart is pending, so the connection is
   // NOT reported dead — the exact flap that used to cascade into a SIGTERM of
   // a healthy backend (#96266).
-  tunnels[0].exitCode = 255
-  tunnels[0].emit('exit', 255)
+  tunnels[0].signalCode = 'SIGTERM'
+  tunnels[0].emit('exit', null, 'SIGTERM')
+  tunnels[0].emit('close', null, 'SIGTERM')
+  assert.equal(logs.filter(line => line.includes('flapped') && line.includes('SIGTERM')).length, 1)
   assert.equal(await conn.isAlive(), true, 'flap within the restart budget must not poison isAlive')
 
   // The restart spawns a replacement -N child.

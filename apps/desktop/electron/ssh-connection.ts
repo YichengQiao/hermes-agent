@@ -1136,7 +1136,7 @@ class SshConnection {
   // Spawn one persistent `ssh -N -L` child for a no-mux tunnel and wait for it
   // to confirm local forwarding on stderr. Resolves once ready. Rejects on a
   // pre-readiness death or confirmation timeout, with the captured stderr on
-  // `error.tunnelStderr` so the caller can classify auth/bind failures. After
+  // `error.stderr` so the caller can classify auth/bind failures. After
   // readiness, a child death is a tunnel FLAP: it is routed into
   // _handleNoMuxTunnelFlap (bounded restart) instead of poisoning isAlive()
   // outright — the old instant-poison path is how a ~10s local tunnel blip
@@ -1173,7 +1173,9 @@ class SshConnection {
 
         settled = true
         clearTimeout(readyTimeout)
-        error.tunnelStderr = stderr
+        // Keep the signal alongside any SSH diagnostic. Without either, preserve
+        // the original spawn or timeout message as the classifier's fallback.
+        if (stderr || error.signal) {error.stderr = stderr}
         reject(error)
       }
 
@@ -1207,12 +1209,13 @@ class SshConnection {
         }
       })
       child.on('error', (error: any) => onDown(`tunnel process failed (${error?.message || error})`, error))
-      child.on('exit', (code: any) =>
-        onDown(`tunnel process exited with code ${code}`, new Error(`tunnel process exited with code ${code}`))
-      )
-      child.on('close', (code: any) =>
-        onDown(`tunnel process closed with code ${code}`, new Error(`tunnel process closed with code ${code}`))
-      )
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        const cause = signal ? `tunnel process exited from signal ${signal}` : `tunnel process exited with code ${code}`
+        onDown(cause, Object.assign(new Error(cause), { signal }))
+      }
+
+      child.on('exit', onExit)
+      child.on('close', onExit)
     })
   }
 
@@ -1305,7 +1308,7 @@ class SshConnection {
           throw this._fail(stopError, SSH_ERROR.UNKNOWN)
         }
 
-        throw this._fail(error?.tunnelStderr || error, SSH_ERROR.UNKNOWN)
+        throw this._fail(error)
       }
 
       return

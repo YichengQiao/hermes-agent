@@ -59,6 +59,9 @@ def serve():
 
 @pytest.fixture(autouse=True)
 def _no_proxy(monkeypatch):
+    # Without any proxy env vars, urllib can still pick up the system proxy on Windows
+    # or macOS. Keep these callbacks on the test server, including the fake DNS names.
+    monkeypatch.setenv("NO_PROXY", "*")
     for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
 

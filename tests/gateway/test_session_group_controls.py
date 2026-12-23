@@ -339,7 +339,16 @@ def test_profiles_list_reuses_its_disk_scan_until_a_profile_changes(tmp_path, mo
     _list_profiles(home)
     assert (len(scans), sibling_parses()) == (first_scans, first_parses)
 
-    meta = home / 'profiles' / 'writer' / 'profile.yaml'
+    # Activity inside an existing profile changes timestamps without changing membership.
+    writer = home / 'profiles' / 'writer'
+    (writer / 'logs').mkdir()
+    for path in (writer / 'config.yaml', writer):
+        stamp = path.stat()
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+    _list_profiles(home)
+    assert (len(scans), sibling_parses()) == (first_scans, first_parses)
+
+    meta = writer / 'profile.yaml'
     meta.write_text('display_name: Renamed Writer\n')
     stat = meta.stat()
     os.utime(meta, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
@@ -348,6 +357,28 @@ def test_profiles_list_reuses_its_disk_scan_until_a_profile_changes(tmp_path, mo
     rows = {row['name']: row for row in _list_profiles(home)['result']['profiles']}
     assert rows['writer']['display_name'] == 'Renamed Writer'
     assert 'scout' in rows
+
+
+def test_profiles_list_tracks_marker_type_rename_and_deletion(tmp_path, monkeypatch):
+    from gateway import session_group_controls as groups
+    from hermes_constants import profile_tombstone_path
+
+    home = _roster_home(tmp_path, monkeypatch)
+    candidate = home / 'profiles' / 'scout'
+    marker = candidate / 'config.yaml'
+    marker.mkdir(parents=True)
+    assert candidate not in groups._named_profile_dirs()
+    marker.rmdir()
+    marker.touch()
+    assert candidate in groups._named_profile_dirs()
+    renamed = candidate.rename(candidate.with_name('observer'))
+    assert renamed in groups._named_profile_dirs() and candidate not in groups._named_profile_dirs()
+    tombstone = profile_tombstone_path(renamed)
+    tombstone.parent.mkdir(exist_ok=True)
+    tombstone.touch()
+    assert renamed not in groups._named_profile_dirs()
+    tombstone.unlink()
+    assert renamed in groups._named_profile_dirs()
 
 
 def test_profiles_list_cache_sees_changes_inside_one_mtime_tick(tmp_path, monkeypatch):

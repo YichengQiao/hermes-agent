@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import Any
 import uuid
@@ -597,12 +598,13 @@ def _stat_key(stat):
     return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
 
 
-def _lstat_key(path):
+def _identity_marker_present(path):
+    # Match named_profile_has_identity, including dangling symlinks, with one lookup.
     try:
-        stat = os.lstat(path)
+        mode = os.lstat(path).st_mode
     except OSError:
-        return None
-    return (stat.st_mode, *_stat_key(stat))
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
 def _named_profile_dirs():
@@ -613,12 +615,12 @@ def _named_profile_dirs():
         with os.scandir(profiles_root) as entries:
             rows = []
             for entry in entries:
-                # Presence (not just timestamps) of every marker ``named_profile_has_identity``
-                # checks, and of the tombstone ``named_profile_is_deleted`` checks: one lstat each.
-                markers = tuple(_lstat_key(os.path.join(entry.path, marker))
-                                for marker in _PROFILE_IDENTITY_MARKERS)
+                # Logs and state.db writes change directory and marker timestamps, but only
+                # membership changes invalidate the cached list of paths.
+                identified = any(_identity_marker_present(os.path.join(entry.path, marker))
+                                 for marker in _PROFILE_IDENTITY_MARKERS)
                 tombstone = os.path.exists(profile_tombstone_path(Path(entry.path)))
-                rows.append((entry.name, _stat_key(entry.stat()), markers, tombstone))
+                rows.append((entry.name, entry.is_dir(), identified, tombstone))
             signature = (_stat_key(os.stat(profiles_root)), tuple(sorted(rows)))
     except OSError:
         signature = None

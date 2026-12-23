@@ -490,6 +490,9 @@ def _check_state_db(should_fix: bool, f: Finding) -> None:
     if state_db_path.exists():
         _state_db_health(f, should_fix, state_db_path, _DHH)
         _state_db_stats(f.issues, state_db_path)
+        with warn_on_error("Could not check retired session targets", ""):
+            from hermes_cli.doctor_retired_sessions import check_retired_sessions
+            check_retired_sessions(f, should_fix, HERMES_HOME, state_db_path)
     else:
         check_info(f"{_DHH}/state.db not created yet (will be created on first session)")
     _state_db_wal(f, should_fix, state_db_path)

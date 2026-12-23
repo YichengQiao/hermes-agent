@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from typing import Iterable
@@ -199,6 +200,38 @@ def list_notify_subs(
             item["delivery_metadata"] = _decode_notify_delivery_metadata(item.get("delivery_metadata"))
         out.append(item)
     return out
+
+
+def local_notify_counts(path: Path, profile: str) -> dict[str, int]:
+    """Count explicitly owned local routes without creating or migrating a shared board."""
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        try:
+            return dict(conn.execute(
+                "SELECT chat_id, COUNT(*) FROM kanban_notify_subs "
+                "WHERE LOWER(platform) = 'local' AND notifier_profile = ? GROUP BY chat_id",
+                (profile,),
+            ))
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+
+
+def remove_local_notify_subs(path: Path, profile: str, counts: dict[str, int]) -> int:
+    """Remove only the confirmed profile's routes. Roll back if the counts changed."""
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.25)) as conn:
+        with _kb.write_txn(conn):
+            for chat_id, expected in counts.items():
+                deleted = conn.execute(
+                    "DELETE FROM kanban_notify_subs "
+                    "WHERE LOWER(platform) = 'local' AND notifier_profile = ? AND chat_id = ?",
+                    (profile, chat_id),
+                )
+                if deleted.rowcount != expected:
+                    raise RuntimeError("Subscription count changed during cleanup")
+    return sum(counts.values())
 
 
 def count_notify_subs(

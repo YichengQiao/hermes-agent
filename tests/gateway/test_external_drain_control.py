@@ -35,6 +35,25 @@ def home(tmp_path, monkeypatch):
 
 
 class TestMarkerContract:
+    def test_a_concurrent_marker_reader_does_not_prevent_release(self, home):
+        """An in-progress watcher read must allow cancel on another handle, including on Windows."""
+        dc.write_drain_request(principal="first")
+        with dc._open_marker(dc.drain_request_path()) as reader:
+            assert dc.clear_drain_request()
+            assert json.load(reader)["principal"] == "first"
+        assert not dc.drain_requested()
+        dc.write_drain_request(principal="next")
+        assert dc.read_drain_request()["principal"] == "next"
+
+    def test_renewal_remains_visible_with_an_open_reader(self, home):
+        dc.write_drain_request(principal="first")
+        with dc._open_marker(dc.drain_request_path()) as reader:
+            dc.write_drain_request(principal="renewed")
+            # The Windows writer may fall back to an in-place rewrite. Both versions
+            # request a drain, and a fresh reader must see the renewed marker.
+            assert json.load(reader)["action"] == "drain"
+            assert dc.read_drain_request()["principal"] == "renewed"
+
     def test_write_then_present(self, home):
         payload = dc.write_drain_request(principal="nas")
         assert dc.drain_requested() is True

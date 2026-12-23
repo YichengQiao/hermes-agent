@@ -16,6 +16,7 @@ import contextlib
 import functools
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -326,11 +327,34 @@ def drain_notification_suppressed(*, home: Optional[Path] = None) -> bool:
     return bool(body and body.get("suppress_notification"))
 
 
+def _open_marker(path: Path):
+    """Let a concurrent cancel unlink the marker while a watcher has it open."""
+    if os.name != "nt":
+        return path.open("r", encoding="utf-8-sig")
+
+    import _winapi
+    import msvcrt
+
+    def open_shared(name, flags):
+        # The CRT's ordinary read handle omits FILE_SHARE_DELETE, so a concurrent
+        # cancel can fail with a sharing violation and leave the gateway draining.
+        share = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        handle = _winapi.CreateFile(name, _winapi.GENERIC_READ, share, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            return msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+
+    return open(path, "r", encoding="utf-8-sig", opener=open_shared)
+
+
 def read_drain_request(*, home: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Return the marker payload, ``{}`` if present but unparseable, ``None`` if absent. Never raises."""
     path = drain_request_path(home)
     try:
-        raw = path.read_text(encoding="utf-8-sig")
+        with _open_marker(path) as reader:
+            raw = reader.read()
     except OSError as e:
         if not isinstance(e, FileNotFoundError):
             _log.warning("drain-control: failed to read %s: %s", path, e)

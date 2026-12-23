@@ -176,6 +176,29 @@ class TestDrainWaitsForApiWork:
 
 class TestDrainAdmission:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("draining", [False, True])
+    async def test_admission_follows_the_bound_runner(self, draining):
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        adapter.gateway_runner = SimpleNamespace(_external_drain_active=draining)
+        other = SimpleNamespace(_draining=not draining)
+        with patch("gateway.run._gateway_runner_ref", lambda: other):
+            async with TestClient(TestServer(_make_admission_app(adapter))) as client:
+                # An accepting owner reaches normal body validation without starting a model.
+                response = await client.post("/v1/chat/completions", json={})
+                assert response.status == (503 if draining else 400)
+                if draining:
+                    assert (await response.json())["error"]["code"] == "gateway_draining"
+
+    def test_model_override_comes_from_the_same_owner(self):
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        adapter.gateway_runner = SimpleNamespace(_session_model_overrides={"s": {"model": "mine"}})
+        other = SimpleNamespace(_session_model_overrides={"s": {"model": "other"}})
+        with patch("gateway.run._gateway_runner_ref", lambda: other):
+            assert adapter._session_model_override_for("s") == {"model": "mine"}
+            adapter.gateway_runner = None
+            assert adapter._session_model_override_for("s") == {"model": "other"}
+
+    @pytest.mark.asyncio
     async def test_drain_refuses_every_agent_start_endpoint(self):
         adapter = APIServerAdapter(PlatformConfig(enabled=True))
         runner = SimpleNamespace(_draining=True, _external_drain_active=False)

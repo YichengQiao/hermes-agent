@@ -11,6 +11,7 @@ gateway transport" (the result was lost). Wait for the gateway to finish startin
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import suppress
 from typing import Any, Optional
 
@@ -21,6 +22,22 @@ from aiohttp import web
 # this handler still runs the job, and the retry would run it twice.
 FIRE_STARTUP_WAIT_SECONDS = 7.0
 _POLL_SECONDS = 0.1
+
+
+def gateway_runner_for(adapter: Any, request: Optional[web.Request] = None) -> Any:
+    """Prefer the serving runner. Standalone adapters may have only a process-level reference."""
+    runner = adapter.gateway_runner
+    if runner is None and request is not None:
+        runner = request.app.get("gateway_runner")
+    if runner is not None:
+        return runner
+    # A live weakref can only exist if the gateway already loaded. Importing the
+    # entire runtime here would block the event loop on the first HTTP request.
+    ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+    if ref is not None:
+        with suppress(Exception):
+            return ref()
+    return None
 
 
 def runner_is_draining(runner: Any) -> bool:
@@ -67,10 +84,6 @@ async def live_adapters_once_started(
     """``(refusal, adapters)`` for a fire: the startup gate's retryable 503, else the gateway's LIVE adapters
     (parity with the built-in ticker: E2EE / relay-fronted platforms have no native credential, so without
     them delivery fails). ``None`` adapters when there is no runner (a self-hosted api_server)."""
-    runner = api_adapter.gateway_runner or request.app.get("gateway_runner")
-    if runner is None:
-        with suppress(Exception):
-            from gateway.run import _gateway_runner_ref
-            runner = _gateway_runner_ref()
+    runner = gateway_runner_for(api_adapter, request)
     refusal = await refuse_until_started(runner, job_id, received_at=received_at)
     return refusal, (getattr(runner, "adapters", None) or None)

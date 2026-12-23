@@ -967,7 +967,7 @@ class HostedRoomRuntime:
                 # exception at that boundary is ambiguous, never a proven failure.
                 submit_attempted, session_id = True, _session_id(session)
                 deadline_monotonic = time.monotonic() + self.turn_timeout_seconds
-                transport.submit(
+                submitted = transport.submit(
                     **_session_kw(profile, session_id), prompt=task["payload"]["prompt"],
                     task=attempt.identity, execution_generation=attempt.execution_generation,
                     attachments=attachments,
@@ -977,7 +977,8 @@ class HostedRoomRuntime:
                     (task["identity"].room_id, _member_id(task)), None)
                 receipt = self._wait_for_terminal(
                     binding, profile=profile, session_id=session_id, attempt=attempt,
-                    transport=transport, deadline_monotonic=deadline_monotonic)
+                    transport=transport, deadline_monotonic=deadline_monotonic,
+                    admission_id=submitted.get("admission_id") if isinstance(submitted, Mapping) else None)
                 if receipt is None:
                     return
                 state.settle_task(self.store, attempt, placement=self.placement, **asdict(receipt), clock=self.clock)
@@ -1070,9 +1071,27 @@ class HostedRoomRuntime:
         finally:
             self.wakeup()
 
+    def _poll_terminal(
+        self, transport: InternalSessionRPC, profile: str, session_id: str, task: Mapping[str, Any],
+        admission_id: str | None,
+    ) -> _TerminalReceipt | None:
+        # The gateway returns an admission id on submit. Standalone and peer transports
+        # still use history, as does recovery after the submitting worker is gone.
+        results = getattr(transport, "results", None)
+        if not (isinstance(admission_id, str) and admission_id and callable(results)):
+            return self._terminal_from_history(transport, profile, session_id, task)
+        for receipt in results(**_session_kw(profile, session_id), admission_ids=[admission_id]):
+            if (receipt.get("message_id") == admission_id
+                    and receipt.get("task_id") == task["identity"].task_id
+                    and receipt.get("execution_generation") == task["execution_generation"]
+                    and receipt.get("status") in {"settled", "failed"}):
+                return _receipt_from(receipt, task["identity"], task["execution_generation"])
+        return None
+
     def _wait_for_terminal(
         self, binding: HostedRoomBinding, *, profile: str, session_id: str,
         attempt: TaskAttempt, transport: InternalSessionRPC, deadline_monotonic: float,
+        admission_id: str | None = None,
     ) -> _TerminalReceipt | None:
         lease = attempt.lease
         observation_failed_at = None
@@ -1106,7 +1125,7 @@ class HostedRoomRuntime:
                 return None
             lease = self._renew_lease_if_needed(lease)
             try:
-                receipt = self._terminal_from_history(transport, profile, session_id, task)
+                receipt = self._poll_terminal(transport, profile, session_id, task, admission_id)
                 if receipt is not None:
                     return receipt
                 info = transport.info(**_session_kw(profile, session_id))

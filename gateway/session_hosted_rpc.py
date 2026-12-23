@@ -115,13 +115,20 @@ class HostedRoomAuthorityRPC:
         await self.authority.resolve(self.principal, self.ref)
         return {'session_id': self.ref.session_id, 'title': f'Group: {self.room_id}'}
 
-    def _rows(self):
+    def _rows(self, *, pending_only=False, admission_ids=None):
         self.authority.authorize(self.principal, self.ref, 'session:read')
         from gateway.session_authority import admission_row
-        rows = [admission_row(row) for row in authority_persistence(self.authority).admissions.list(
-            session_id=self.ref.session_id, pending_only=False)]
+        admissions = authority_persistence(self.authority).admissions
+        if admission_ids is None:
+            records = admissions.list(session_id=self.ref.session_id, pending_only=pending_only)
+        else:
+            # Match live rows in this session, preserving ledger order for the newest-first byte budget.
+            records = sorted((record for key in set(admission_ids)
+                              for record in admissions.match(session_id=self.ref.session_id, admission_id=key)),
+                             key=lambda record: record.seq)
         result = []
-        for row in rows:
+        for record in records:
+            row = admission_row(record)
             if not same_owner(row['principal_id'], self.principal.subject) or not row['request_id'].startswith('hosted:'):
                 continue
             try:
@@ -153,14 +160,14 @@ class HostedRoomAuthorityRPC:
                 receipt['tools_omitted'] = omitted
         callback = self.callbacks.pop(row['admission_id'], None)
         if callback is not None and notify:
-            callback(receipt)
+            callback(dict(receipt))  # results() may truncate its own copy for the socket
         return receipt
 
     async def _submit(self, params):
         task, generation = params['task'], params['execution_generation']
         request_id = 'hosted:' + json.dumps([asdict(task), generation], sort_keys=True, separators=(',', ':'))
         # Refuse unknown before submit: submit itself schedules the queue on retries.
-        rows = self._rows()
+        rows = self._rows(pending_only=True)
         if any(row['status'] == 'unknown' for row, _, _ in rows):
             raise AuthorityRefusal('unknown_execution')
         from gateway.session_hosted_attachments import prepare_before_submit, submission_payload
@@ -182,9 +189,8 @@ class HostedRoomAuthorityRPC:
                 self.authority.waiters[receipt.admission_id] = waiter
             waiter.add_done_callback(lambda done: self._completed(receipt.admission_id, done))
         if receipt.status == 'terminal':
-            for row, identity, gen in self._rows():
-                if row['admission_id'] == receipt.admission_id:
-                    self._terminal(row, identity, gen)
+            for row, identity, gen in self._rows(admission_ids=[receipt.admission_id]):
+                self._terminal(row, identity, gen)
         return asdict(receipt)
 
     def _completed(self, admission_id, future):
@@ -197,8 +203,8 @@ class HostedRoomAuthorityRPC:
         if self.authorizer('terminal', None, None) is not True:
             self.callbacks.pop(admission_id, None)
             return
-        for row, task, generation in self._rows():
-            if row['admission_id'] == admission_id and row['status'] == 'terminal':
+        for row, task, generation in self._rows(admission_ids=[admission_id]):
+            if row['status'] == 'terminal':
                 self._terminal(row, task, generation)
 
     async def _history(self, params):
@@ -229,8 +235,8 @@ class HostedRoomAuthorityRPC:
             raise AuthorityRefusal('invalid_params')
         from tui_gateway.hosted_room_driver import MAX_TERMINAL_TEXT_BYTES
         receipts, used = [], 0
-        for row, task, generation in reversed(self._rows()):
-            if row['status'] != 'terminal' or (wanted is not None and row['admission_id'] not in wanted):
+        for row, task, generation in reversed(self._rows(admission_ids=wanted)):
+            if row['status'] != 'terminal':
                 continue
             receipt = self._terminal(row, task, generation)
             raw = receipt['text'].encode('utf-8')
@@ -243,11 +249,15 @@ class HostedRoomAuthorityRPC:
         return receipts[::-1]
 
     async def _info(self, params):
-        rows = self._rows()
-        for row, task, generation in rows:
-            if row['status'] == 'terminal':
-                self._terminal(row, task, generation)
-        current = next(((row, task, generation) for row, task, generation in rows if row['status'] in {'started', 'unknown', 'queued'}), None)
+        rows = self._rows(pending_only=True)
+        # A waiter can miss a durable settlement. Reconcile just those callbacks whose
+        # admissions left the pending queue, including a queued cancellation.
+        outstanding = self.callbacks.keys() - {row['admission_id'] for row, _, _ in rows}
+        if outstanding:
+            for row, task, generation in self._rows(admission_ids=outstanding):
+                if row['status'] == 'terminal':
+                    self._terminal(row, task, generation)
+        current = rows[0] if rows else None
         result = {'active': current is not None and current[0]['status'] != 'unknown',
                   'task_id': current[1].task_id if current else None,
                   'execution_generation': current[2] if current else None,

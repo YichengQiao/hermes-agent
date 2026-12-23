@@ -26,6 +26,39 @@ def _started_attempt(store, runtime):
         store, identity, lease, placement="profile", expected_cancel_generation=0, clock=runtime.clock)
 
 
+def test_live_attempt_polls_its_own_admission_without_loading_the_transcript(db: Path, store):
+    class ReceiptRPC(FakeSessionRPC):
+        def submit(self, **kwargs):
+            super().submit(**kwargs)
+            self.generation = kwargs["execution_generation"]
+            return {"admission_id": "current"}
+
+        def results(self, *, admission_ids, **kwargs):
+            self.calls.append(("results", admission_ids))
+            poll = sum(kind == "results" for kind, _ in self.calls)
+            if poll == 1:
+                return []
+            return [{"task_id": identity.task_id, "execution_generation": self.generation - int(poll == 2),
+                     "status": "settled", "message_id": "current", "settlement_id": "current",
+                     "text": "stale" if poll == 2 else "done"}]
+
+        def history(self, **kwargs):
+            self.calls.append(("history", kwargs))
+            return [{"task_id": identity.task_id, "execution_generation": self.generation,
+                     "role": "assistant", "status": "settled", "content": "unexpected transcript"}]
+
+    rpc = ReceiptRPC(auto_complete=False)
+    runtime = _runtime(store, rpc, active_poll_interval_seconds=0.01)
+    attempt = _started_attempt(store, runtime)
+    identity = attempt.identity
+    runtime._execute_attempt(BINDING, state.get_task(store, identity, placement="profile"), attempt)
+    task = state.get_task(store, identity, placement="profile")
+    assert task["status"] == "settled" and task["result"]["text"] == "done"
+    assert [ids for method, ids in rpc.calls if method == "results"] == [["current"]] * 3
+    assert any(method == "info" for method, _ in rpc.calls)
+    assert not any(method == "history" for method, _ in rpc.calls)
+
+
 def test_live_terminal_settle_commits_after_plain_expiry_of_its_own_lease(db: Path, store):
     now = [1_000.0]
     runtime = _runtime(store, FakeSessionRPC(), clock=lambda: now[0])

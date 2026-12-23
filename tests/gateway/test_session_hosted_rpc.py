@@ -144,6 +144,84 @@ def test_room_binding_exact_retry_terminal_history_and_unknown(hosted_owner):
     assert seen and all(t != threading.get_ident() for t in seen)
 
 
+def test_member_poll_reads_only_pending_admissions_and_requested_receipts(hosted_owner, monkeypatch):
+    from gateway import session_results
+    from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+
+    authority, loop, principal, _ = hosted_owner
+    store = authority.persistence
+    coords = dict(profile='default', source='bot_room')
+    callbacks = []
+
+    def member(name):
+        rpc = HostedRoomAuthorityRPC(authority, loop, room_id=name, member_id='member', profile='default',
+                                     principal=principal, authorize=lambda *args: True)
+        sid = rpc.create(**coords, title=f'Group: {name}')['session_id']
+        return rpc, dict(**coords, session_id=sid)
+
+    def submit(rpc, session, name):
+        return rpc.submit(**session, prompt='input', task=HostedTaskIdentity(rpc.room_id, name, 'thread', name),
+                          execution_generation=1, on_terminal=callbacks.append)['admission_id']
+
+    def settle(session, text):
+        row = store.admissions.claim(epoch=authority.epoch, session_id=session['session_id'])
+        store.admissions.settle(epoch=authority.epoch, admission_id=row.admission_id, generation=row.generation,
+                                outcome='completed', result={'result': {'final_response': text}, 'usage': {}})
+
+    rpc, session = member('one')
+    other, elsewhere = member('two')
+    foreign = submit(other, elsewhere, 'foreign')
+    settle(elsewhere, 'private')
+    earlier = []
+    for i in range(4):
+        earlier.append(submit(rpc, session, f'old-{i}'))
+        settle(session, f'reply-{i}')
+    assert len(rpc.results(**session)) == 4
+    callbacks.clear()
+    active = submit(rpc, session, 'active')
+
+    scans, reads = [], []
+    repo = type(store.admissions)
+    original_list, original_result = repo.list, session_results.admission_result
+
+    def tracked_list(self, *, session_id, pending_only=True):
+        if not pending_only:
+            scans.append(session_id)
+        return original_list(self, session_id=session_id, pending_only=pending_only)
+
+    def tracked_result(store, admission_id, **kwargs):
+        reads.append(admission_id)
+        return original_result(store, admission_id, **kwargs)
+
+    monkeypatch.setattr(repo, 'list', tracked_list)
+    monkeypatch.setattr(session_results, 'admission_result', tracked_result)
+    for _ in range(3):
+        assert rpc.info(**session)['task_id'] == 'active'
+        assert rpc.results(**session, admission_ids=[active]) == []
+    assert (len(scans), len(reads)) == (0, 0)
+
+    # A durable settlement without a waiter notification must still reach the callback exactly once.
+    settle(session, 'done')
+    assert rpc.info(**session)['status'] == 'idle'
+    assert rpc.info(**session)['status'] == 'idle'
+    assert reads == [active]
+    assert [row['text'] for row in callbacks] == ['done']
+    # A new RPC per request (another profile's owner) has no in-memory state to rely on.
+    fresh, _ = member('one')
+    selected = fresh.results(**session, admission_ids=[active, foreign, earlier[0], active, 'absent'])
+    assert [row['text'] for row in selected] == ['reply-0', 'done']
+    assert fresh.results(**session, admission_ids=[]) == []
+    assert not scans
+
+    # Only the socket response gets the wire limit, even if results() delivers the callback.
+    from tui_gateway.hosted_room_driver import MAX_TERMINAL_TEXT_BYTES
+    text = 'z' * (MAX_TERMINAL_TEXT_BYTES + 20)
+    large = submit(rpc, session, 'large')
+    settle(session, text)
+    bounded, = rpc.results(**session, admission_ids=[large])
+    assert bounded['text'] != text and callbacks[-1]['text'] == text
+
+
 def test_controls_are_exact_current_admission_and_loop_safe(hosted_owner):
     from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
     from persistence.gateway.hosted_rooms import HostedTaskIdentity

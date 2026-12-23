@@ -23,6 +23,7 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 
+from gateway import drain_control
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.config import Platform
@@ -270,6 +271,10 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
                 if code == protocol.ERR_RATE_LIMITED:
                     protocol.metrics.rate_limit_triggers += 1
                 return self._error(http, req_id, code, msg)
+        # The marker belongs to the serving gateway. Check before entering the routed
+        # profile's scope, creating a task or sending the first SSE headers.
+        if handler_name in ("_rpc_message_send", "_rpc_message_stream") and drain_control.drain_requested():
+            return self._error(200, req_id, protocol.ERR_RUNTIME_DRAINING, "runtime_draining")
         agent = route["agent"]
         # Messages read and write this profile's conversation logs; this thread carries no profile scope.
         scope = adapter._scope_ctx.copy()

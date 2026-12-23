@@ -81,7 +81,7 @@ import {
   REAP_PROBE_TIMEOUT_MS
 } from './backend-claim'
 import { createBackendConnectionState } from './backend-connection-state'
-import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleConnectionDescriptor, sameGatewayDescriptor } from './backend-descriptor-cache'
+import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleConnectionDescriptor, forgetStaleDescriptor, forgetStalePrimaryDescriptor } from './backend-descriptor-cache'
 import { BackendDialClaims } from './backend-dial-claim'
 import { buildDesktopBackendEnv, POSIX_SANE_PATH_ENTRIES, profileBackendParentEnv } from './backend-env'
 import { isNousCloudAgentUrl, isReauthRequiredError, waitForHermesReady } from './backend-health'
@@ -7225,7 +7225,7 @@ async function freshGatewayWsUrl(profile: string, sender: Electron.WebContents) 
   const connection = await ensureBackend(profile)
 
   if (connection.gatewayEndpoint) {
-    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: () => forgetLocalGatewayDescriptor(profile), launchHome: HERMES_HOME,
+    return localGatewayDial({ ensure: () => ensureBackend(profile), forget: failed => forgetLocalGatewayDescriptor(profile, failed), launchHome: HERMES_HOME,
       prepare: (baseUrl, ticket) => localGatewayDials.prepare(baseUrl, ticket, sender.id), profile: String(profile ?? '') })
   }
 
@@ -9503,31 +9503,27 @@ function profileRouteOptions(
 // so the next ensureBackend() re-runs `gateway ensure` (attach or start) instead
 // of minting tickets against a dead control socket. Nothing is killed: the
 // descriptor never owned the runtime.
-async function forgetLocalGatewayDescriptor(profile, request?: { method?: string; path?: string }) {
+async function forgetLocalGatewayDescriptor(profile, failed: unknown, request?: { method?: string; path?: string }) {
   const key = profile && String(profile).trim() ? String(profile).trim() : primaryProfileKey()
   // Resolve the route the failed call used (B2-15): an unscopable mutation's stale entry is pooled.
-  invalidateLocalGatewayRoute({
-    clearPool: poolKey => {
-      if (backendPool.delete(poolKey)) {
-        rememberLog(`[gateway] forgot stale canonical endpoint for profile "${poolKey}"; re-ensuring`)
-      }
-    },
-    clearPrimary: () => {
-      const attempt = backendConnectionState.startAttempt()
-      attempt.promise = backendConnectionState.getPromise()
-      backendConnectionState.clearPromiseForAttempt(attempt)
-      rememberLog(`[gateway] forgot stale canonical endpoint for primary "${key}"; re-ensuring`)
-    },
+  const cleared = await invalidateLocalGatewayRoute({
+    failed,
     key,
+    pool: backendPool,
+    primary: backendConnectionState,
     request,
     routeOptions: profileRouteOptions
   })
+
+  if (cleared) {
+    rememberLog(`[gateway] forgot stale canonical endpoint for ${cleared === 'pool' ? 'profile' : 'primary'} "${key}"; re-ensuring`)
+  }
 }
 
 // The stale descriptor of another host's gateway: its pool entry when it is cached there, else the
 // primary when the registry handed out the primary's descriptor (reuseMatchingPrimarySshBackend).
 // Matched by identity; a descriptor that has already been replaced is left alone.
-async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unknown) {
+async function forgetRemoteGatewayDescriptor(connectionId, profile, failed: unknown) {
   const key = await forgetStaleConnectionDescriptor(backendPool, p => backendScopeKey(connectionId, p), profile, failed)
 
   if (key) {
@@ -9536,12 +9532,7 @@ async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unk
     return
   }
 
-  const primary = backendConnectionState.getPromise()
-
-  if (primary && failed !== undefined && sameGatewayDescriptor(await primary.catch(() => null), failed) && backendConnectionState.getPromise() === primary) {
-    const attempt = backendConnectionState.startAttempt()
-    attempt.promise = primary
-    backendConnectionState.clearPromiseForAttempt(attempt)
+  if (await forgetStalePrimaryDescriptor(backendConnectionState, failed)) {
     rememberLog('[gateway] forgot stale remote gateway descriptor of the primary; re-attaching')
   }
 }
@@ -9550,7 +9541,7 @@ async function forgetRemoteGatewayDescriptor(connectionId, profile, failed?: unk
 // either delegates to the v1 profile route or pools a forced-local child under
 // its composite key, so the stale descriptor lives wherever ensureRegistryBackend
 // put it.
-async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed?) {
+async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed: unknown) {
   const profileKey = String(profile ?? '').trim() || 'default'
 
   // Any other connection (an SSH host attached to its own gateway) caches its descriptor under its
@@ -9565,10 +9556,10 @@ async function forgetRegistryLocalGatewayDescriptor(connectionId, profile, faile
   })
 
   if (localRoute.delegate) {
-    return forgetLocalGatewayDescriptor(profile)
+    return forgetLocalGatewayDescriptor(profile, failed)
   }
 
-  if (backendPool.delete(localRoute.poolKey)) {
+  if (await forgetStaleDescriptor(backendPool, localRoute.poolKey, failed)) {
     rememberLog(`[gateway] forgot stale canonical endpoint for connection "${String(connectionId || '').trim() || 'primary'}" profile "${profileKey}"; re-ensuring`)
   }
 }
@@ -15024,7 +15015,7 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
         checkTransferBackend(request?.expectedTransferSource, current)
         return fetchJsonForBackend(current, reqPath, fetchOpts)
       },
-      forget: (targetProfile, routeReq) => forgetLocalGatewayDescriptor(targetProfile, routeReq),
+      forget: (targetProfile, routeReq, failed) => forgetLocalGatewayDescriptor(targetProfile, failed, routeReq),
       method: request?.method,
       passive: request?.passive,
       rawPath: request?.path,

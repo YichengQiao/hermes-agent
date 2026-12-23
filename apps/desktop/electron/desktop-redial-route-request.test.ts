@@ -1,5 +1,6 @@
 import { expect, test, vi } from 'vitest'
 
+import { createBackendConnectionState } from './backend-connection-state'
 import { type ProfileRouteOptions, resolveProfileBackendRoute } from './connection-config'
 import { invalidateLocalGatewayRoute, type ProfileApiRouteRequest, sendProfileApiRequest } from './profile-api-redial'
 
@@ -24,27 +25,26 @@ function createFakeRoutingHost() {
     requestPath: request?.path
   })
 
-  let primaryGeneration = 1
-  const poolGenerations = new Map<string, number>()
+  const primary = createBackendConnectionState<never, FakeDescriptor>()
+  const pool = new Map<string, { connectionPromise: Promise<FakeDescriptor> }>()
+  const generations = new Map<string, number>()
 
-  let cachedPrimary: FakeDescriptor | null = {
-    backend: 'primary',
-    baseUrl: 'http://127.0.0.1:8001',
-    gatewayEndpoint: { instance_id: 'primary-1' },
-    profile: 'default'
+  function dial(backend: FakeDescriptor['backend'], profile: string): Promise<FakeDescriptor> {
+    const key = backend === 'primary' ? backend : `pool-${profile}`
+    const generation = (generations.get(key) ?? 0) + 1
+
+    generations.set(key, generation)
+
+    return Promise.resolve({
+      backend,
+      baseUrl: `http://127.0.0.1:${(backend === 'primary' ? 8000 : 9000) + generation}`,
+      gatewayEndpoint: { instance_id: `${key}-${generation}` },
+      profile
+    })
   }
 
-  const pool = new Map<string, FakeDescriptor>([
-    [
-      'work',
-      {
-        backend: 'pool',
-        baseUrl: 'http://127.0.0.1:9001',
-        gatewayEndpoint: { instance_id: 'pool-work-1' },
-        profile: 'work'
-      }
-    ]
-  ])
+  primary.setPromise(primary.startAttempt(), dial('primary', 'default'))
+  pool.set('work', { connectionPromise: dial('pool', 'work') })
 
   const ensureCalls: Array<{ opts: { passive?: boolean; request: ProfileApiRouteRequest }; profile: string }> = []
   const forgetCalls: Array<{ profile: string; request: ProfileApiRouteRequest }> = []
@@ -55,54 +55,34 @@ function createFakeRoutingHost() {
     const route = resolveProfileBackendRoute(profile, routeOptions(profile, opts.request))
 
     if (route.backend === 'primary') {
-      if (!cachedPrimary) {
-        primaryGeneration += 1
-        cachedPrimary = {
-          backend: 'primary',
-          baseUrl: `http://127.0.0.1:${8000 + primaryGeneration}`,
-          gatewayEndpoint: { instance_id: `primary-${primaryGeneration}` },
-          profile: 'default'
-        }
-      }
+      const cached = primary.getPromise()
 
-      return cachedPrimary
+      if (cached) {return cached}
+
+      const next = dial('primary', 'default')
+      primary.setPromise(primary.startAttempt(), next)
+
+      return next
     }
 
-    let entry = pool.get(profile)
+    const entry = pool.get(profile)
 
-    if (!entry) {
-      const nextGen = (poolGenerations.get(profile) ?? 1) + 1
-      poolGenerations.set(profile, nextGen)
-      entry = {
-        backend: 'pool',
-        baseUrl: `http://127.0.0.1:${9000 + nextGen}`,
-        gatewayEndpoint: { instance_id: `pool-${profile}-${nextGen}` },
-        profile
-      }
-      pool.set(profile, entry)
-    }
+    if (entry) {return entry.connectionPromise}
 
-    return entry
+    const connectionPromise = dial('pool', profile)
+    pool.set(profile, { connectionPromise })
+
+    return connectionPromise
   })
 
-  const forget = vi.fn((profile: string, request: ProfileApiRouteRequest) => {
+  const forget = vi.fn(async (profile: string, request: ProfileApiRouteRequest, failed: FakeDescriptor) => {
     forgetCalls.push({ profile, request: { ...request } })
-    invalidateLocalGatewayRoute({
-      clearPool: key => {
-        pool.delete(key)
-        cleared.push(`pool:${key}`)
-      },
-      clearPrimary: () => {
-        cachedPrimary = null
-        cleared.push('primary')
-      },
-      key: profile,
-      request,
-      routeOptions
-    })
+    const retired = await invalidateLocalGatewayRoute({ failed, key: profile, pool, primary, request, routeOptions })
+
+    if (retired) {cleared.push(retired === 'primary' ? 'primary' : `pool:${profile}`)}
   })
 
-  return { cleared, ensure, ensureCalls, forget, forgetCalls, pool, primary: () => cachedPrimary }
+  return { cleared, ensure, ensureCalls, forget, forgetCalls, pool, primary }
 }
 
 // B2-15: an unscopable mutating REST call keeps its pooled backend only while the routing decision
@@ -135,7 +115,7 @@ test('stale-ticket redial preserves original method/path/body routing inputs and
   })
 
   expect(host.cleared).toEqual(['pool:work'])
-  expect(host.primary()?.gatewayEndpoint?.instance_id).toBe('primary-1')
+  expect((await host.primary.getPromise())?.gatewayEndpoint?.instance_id).toBe('primary-1')
   expect(host.forgetCalls).toEqual([{ profile: 'work', request: { method: 'POST', path: rawPath } }])
   expect(host.ensureCalls).toEqual([
     { opts: { passive: true, request: { method: 'POST', path: rawPath } }, profile: 'work' },
@@ -149,6 +129,36 @@ test('stale-ticket redial preserves original method/path/body routing inputs and
     requestPath: rawPath
   })
   expect(fetch).toHaveBeenCalledTimes(2)
+})
+
+test.each([
+  ['GET', '/api/sessions', 'primary-2'],
+  ['POST', '/api/not-a-real-route/destroy', 'pool-work-2']
+])('a late ticket failure reuses the replacement for %s %s', async (method, rawPath, expected) => {
+  const host = createFakeRoutingHost()
+  const route = {
+    ensure: host.ensure, forget: host.forget, method, rawPath, requestPath: rawPath, routeProfile: 'work', timeoutMs: 8000
+  }
+  const first = await host.ensure('work', { request: { method, path: rawPath } })
+  const fetch = async (connection: FakeDescriptor) => {
+    if (connection === first) {throw new Error('Gateway ticket expired')}
+    return connection.gatewayEndpoint?.instance_id
+  }
+
+  const late = await sendProfileApiRequest({
+    ...route,
+    fetch: async connection => {
+      if (connection === first) {
+        // Another request has already redialed by the time our old ticket fails.
+        const sibling = await sendProfileApiRequest({ ...route, fetch })
+        expect(sibling.response).toBe(expected)
+      }
+      return fetch(connection)
+    }
+  })
+
+  expect(late.response).toBe(expected)
+  expect(host.cleared).toHaveLength(1)
 })
 
 test('stale-ticket redial on a primary-routed GET invalidates only the primary descriptor', async () => {
@@ -175,7 +185,7 @@ test('stale-ticket redial on a primary-routed GET invalidates only the primary d
   })
 
   expect(host.cleared).toEqual(['primary'])
-  expect(host.pool.get('work')?.gatewayEndpoint?.instance_id).toBe('pool-work-1')
+  expect((await host.pool.get('work')?.connectionPromise)?.gatewayEndpoint?.instance_id).toBe('pool-work-1')
   expect(sent.connection.backend).toBe('primary')
   expect(sent.connection.gatewayEndpoint?.instance_id).toBe('primary-2')
   expect(sent.response).toEqual({ instance: 'primary-2' })

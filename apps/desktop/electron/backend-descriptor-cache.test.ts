@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleConnectionDescriptor, forgetStaleDescriptor, sameGatewayDescriptor } from './backend-descriptor-cache'
+import { createBackendConnectionState } from './backend-connection-state'
+import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleConnectionDescriptor, forgetStaleDescriptor, forgetStalePrimaryDescriptor, sameGatewayDescriptor } from './backend-descriptor-cache'
 import { backendScopeKey } from './connection-registry'
 import { resolveSharedSshProfileBackend } from './ssh-shared-profile-backend'
 
@@ -57,6 +58,19 @@ describe('retiring the descriptor a redial found stale', () => {
     expect(sameGatewayDescriptor({ ...failed, connectionId: 'office' }, failed)).toBe(true)
     expect(sameGatewayDescriptor({ ...failed, gatewayEndpoint: { ...endpoint } }, failed)).toBe(false)
     expect(sameGatewayDescriptor(null, failed)).toBe(false)
+  })
+
+  it('keeps a primary replaced while checking the failed SSH descriptor', async () => {
+    const state = createBackendConnectionState<never, typeof failed>()
+    state.setPromise(state.startAttempt(), Promise.resolve(failed))
+    const pending = forgetStalePrimaryDescriptor(state, { ...failed, profile: 'work' })
+    const replacement = Promise.resolve({ ...failed, gatewayEndpoint: { ...endpoint } })
+    state.setPromise(state.startAttempt(), replacement)
+
+    expect(await pending).toBe(false)
+    expect(state.getPromise()).toBe(replacement)
+    expect(await forgetStalePrimaryDescriptor(state, { ...await replacement, profile: 'work' })).toBe(true)
+    expect(state.getPromise()).toBeNull()
   })
 
   it('retires the cached entry only when it holds the failed descriptor', async () => {

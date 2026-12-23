@@ -2,7 +2,9 @@ import { expect, test, vi } from 'vitest'
 
 import { pluginWsPath } from '../../shared/src/plugin-ws-path'
 
-import { createLocalGatewayDials, type GatewayEndpoint } from './local-gateway'
+import { createBackendConnectionState } from './backend-connection-state'
+import { forgetStalePrimaryDescriptor } from './backend-descriptor-cache'
+import { createLocalGatewayDials, type GatewayEndpoint, registerRemoteGatewayTickets } from './local-gateway'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 
 // PLG-1: a local gateway's plugin socket rides the native-http grant its REST twin uses. The grant
@@ -111,6 +113,43 @@ test('a mint refused for a permission reason is a named reply, any other failure
   // An owner that is gone (redialed once, then still gone) is a connection failure: the renderer retries.
   mint.mockRejectedValue(new Error('Gateway ticket control socket missing'))
   await expect(handler(request, 3)).rejects.toThrow('Gateway ticket control socket missing')
+})
+
+test('a plugin dial losing its SSH ticket channel keeps the primary that replaced it', async () => {
+  const gatewayEndpoint: GatewayEndpoint = { ...endpoint, transport: 'ssh', instance_id: 'gw-1' }
+  const stale = { baseUrl: 'http://127.0.0.1:51010', gatewayEndpoint }
+  const next = { baseUrl: 'http://127.0.0.1:51011', gatewayEndpoint: { ...gatewayEndpoint } }
+  const state = createBackendConnectionState<never, typeof stale>()
+  state.setPromise(state.startAttempt(), Promise.resolve(stale))
+  const replacement = Promise.resolve(next)
+  const unregister = registerRemoteGatewayTickets(next.baseUrl, next.gatewayEndpoint, { mint: async () => 'fresh' })
+
+  try {
+    const handler = createPluginWsUrlHandler({
+      ensureBackend: async () => {
+        const current = await state.getPromise()
+
+        if (!current) {throw new Error('unexpected third dial')}
+
+        return { ...current }
+      },
+      ensureRegistryBackend: vi.fn(),
+      forgetLocalGatewayDescriptor: async (_, failed) => {
+        // Another dial installed a new tunnel before the old channel's failure was handled.
+        state.setPromise(state.startAttempt(), replacement)
+        expect(failed.gatewayEndpoint).toBe(stale.gatewayEndpoint)
+        await forgetStalePrimaryDescriptor(state, failed)
+      },
+      forgetRegistryLocalGatewayDescriptor: vi.fn(),
+      launchHome: '/home/u/.hermes',
+      prepare: (origin, _path, ticket) => `${origin}|${ticket}`
+    })
+
+    await expect(handler({ path: '/events', pluginId: 'kanban', profile: 'default' }, 3)).resolves.toBe(`${next.baseUrl}|fresh`)
+    expect(state.getPromise()).toBe(replacement)
+  } finally {
+    unregister()
+  }
 })
 
 test('the shared local dial keeps the gateway socket on an interactive grant', async () => {

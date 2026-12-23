@@ -41,8 +41,8 @@ interface ResolvedBackend {
 export function createPluginWsUrlHandler(deps: {
   ensureBackend: (profile: unknown) => Promise<ResolvedBackend>
   ensureRegistryBackend: (connectionId: unknown, profile: unknown) => Promise<ResolvedBackend>
-  forgetLocalGatewayDescriptor: (profile: unknown) => Promise<void> | void
-  forgetRegistryLocalGatewayDescriptor: (connectionId: unknown, profile: unknown, failed?: unknown) => Promise<void> | void
+  forgetLocalGatewayDescriptor: (profile: unknown, failed: ResolvedBackend) => Promise<void> | void
+  forgetRegistryLocalGatewayDescriptor: (connectionId: unknown, profile: unknown, failed: ResolvedBackend) => Promise<void> | void
   launchHome: string
   mint?: typeof mintLocalGatewayTicket
   prepare: (origin: string, path: string, ticket: string, webContentsId: number) => string
@@ -59,7 +59,7 @@ export function createPluginWsUrlHandler(deps: {
     try {
       return await localGatewayDial({
         ensure,
-        forget: failed => (connectionId ? deps.forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed) : deps.forgetLocalGatewayDescriptor(profile)),
+        forget: failed => (connectionId ? deps.forgetRegistryLocalGatewayDescriptor(connectionId, profile, failed) : deps.forgetLocalGatewayDescriptor(profile, failed)),
         launchHome: deps.launchHome,
         mint: deps.mint,
         prepare: (baseUrl, ticket) => deps.prepare(baseUrl, path, ticket, webContentsId),

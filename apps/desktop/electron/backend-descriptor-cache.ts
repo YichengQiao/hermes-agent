@@ -7,8 +7,27 @@
  * loser of that race can neither evict the winner nor resurrect itself.
  */
 
+import type { BackendConnectionState } from './backend-connection-state'
+
 export interface BackendDescriptorEntry {
   connectionPromise: Promise<unknown> | null
+}
+
+/** A second ticket failure may arrive after a sibling has already replaced the primary. */
+export async function forgetStalePrimaryDescriptor<TProcess, TConnection>(
+  state: BackendConnectionState<TProcess, TConnection>,
+  failed: unknown
+): Promise<boolean> {
+  const primary = state.getPromise()
+
+  if (!primary || !sameGatewayDescriptor(await primary.catch(() => null), failed) || state.getPromise() !== primary) {
+    return false
+  }
+
+  const attempt = state.startAttempt()
+  attempt.promise = primary
+
+  return state.clearPromiseForAttempt(attempt)
 }
 
 /** Drop a failed entry — only if it is still the installed one. */

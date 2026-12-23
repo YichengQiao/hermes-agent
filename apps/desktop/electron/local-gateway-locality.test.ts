@@ -1,3 +1,5 @@
+import path from 'node:path'
+
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { resolveProfileApiRequest, resolveProfileBackendRoute } from './connection-config'
@@ -75,7 +77,7 @@ describe('local-only gateway actions refuse a remote endpoint', () => {
     expect(() => routedGatewayEndpoint(remote, 'work', '/home/me/.hermes')).toThrow(REFUSED)
     await expect(routedTicketEndpoint(remote, 'work', '/home/me/.hermes')).rejects.toThrow(REFUSED)
     // The same routes still work for this machine's endpoint.
-    expect(routedGatewayEndpoint(local, 'work', '/home/me/.hermes').profile_id).toBe('/home/me/.hermes/profiles/work')
+    expect(routedGatewayEndpoint(local, 'work', local.profile_id).profile_id).toBe(path.join(local.profile_id, 'profiles', 'work'))
   })
 
   test('the baseUrl === api_origin rule never accepts a remote endpoint, even when the origins match', async () => {

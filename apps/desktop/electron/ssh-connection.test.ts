@@ -99,18 +99,25 @@ test('controlSocketPath is stable, short, and host-distinct', () => {
   assert.match(path.basename(a), /^[0-9a-f]{16}\.sock$/)
 })
 
-test('controlSocketPath default base stays under sun_path even with the temp-listener suffix', () => {
+test('the default connection uses a control socket only where mux is supported', () => {
+  const conn = new SshConnection({ user: 'hermes', host: 'remote-build-server' })
+  assert.equal(conn.connectionKey, controlSocketPath('hermes', 'remote-build-server', 22))
+
+  if (process.platform === 'win32') {
+    // The key identifies the connection on Windows, but no socket is bound.
+    assert.equal(conn.controlPath, '')
+
+    return
+  }
+
+  assert.equal(conn.controlPath, conn.connectionKey)
   // OpenSSH binds a temporary listener at `<ControlPath>.<16 random chars>` (a
   // 17-byte suffix) while opening the master. The macOS regression was the
   // default base under os.tmpdir() (/var/folders/.../T/) pushing it over 104.
-  const p = controlSocketPath('hermes', 'remote-build-server', 22) // no baseDir → default
-  const worstCase = `${p}.0123456789abcdef` // mimic the .<16-char> temp suffix
-  assert.ok(
-    worstCase.length <= 104,
-    `default control socket + temp suffix must fit sun_path (got ${worstCase.length}: ${worstCase})`
-  )
+  const bytes = Buffer.byteLength(`${conn.controlPath}.0123456789abcdef`)
+  assert.ok(bytes <= 104, `default control socket + temp suffix must fit sun_path (got ${bytes} bytes)`)
   // And it must NOT live under the deeply-nested macOS per-user temp dir.
-  assert.ok(!p.includes('/var/folders/'), 'default base must not be os.tmpdir() on macOS')
+  assert.ok(!conn.controlPath.includes('/var/folders/'), 'default base must not be os.tmpdir() on macOS')
 })
 
 test.runIf(process.platform !== 'win32')(
@@ -598,7 +605,7 @@ test('mux forward keeps the ControlPersist master alive until the final forward 
   try {
     const spawnFn = scriptedSpawn({ code: 0 })
 
-    const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+    const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
 
     await conn.forward(5000, 6000)
     await conn.forward(5001, 6001)
@@ -746,7 +753,7 @@ test('mux open() does not classify a signal-killed master with empty stderr as u
     return { signal: 'SIGHUP', stderr: '' }
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
 
   await assert.rejects(
     () => conn.open(),
@@ -816,6 +823,7 @@ test('close() does not report a signal-killed -O exit with empty stderr as unrea
     { host: 'box', user: 'me' },
     {
       spawnFn,
+      mux: true,
       controlDir: '/tmp/d',
       controlMasterHolders: createControlMasterHolders(),
       rememberLog: line => logs.push(line)

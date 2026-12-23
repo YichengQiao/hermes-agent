@@ -640,6 +640,17 @@ def _context_lines(context: Mapping[str, str] | None) -> list[str]:
     return [*lines, ""] if lines else []
 
 
+def _routing_line(room: DiscussionRoom, context: Mapping[str, str]) -> str:
+    """Describe the policy at discussion start, even on a turn that bypassed the router."""
+    if lead := lead_routing.lead_member(room, context):
+        policy = f"lead (@{lead.handle} chooses who answers)"
+    elif context.get("routing") == "auto":
+        policy = "auto (a model picks who answers, falling back to everyone)"
+    else:
+        policy = "everyone (each member gets a turn)"
+    return f"Room routing for new user threads without mentions: {policy}. The user can change this in Group chat settings."
+
+
 def _build_prompt(
     *, room: DiscussionRoom, member: DiscussionMember, messages: Sequence[_ValidatedEvent], watermark: int,
     seen_through_seq: int, reply_required: bool = False, context: Mapping[str, str] | None = None,
@@ -648,7 +659,8 @@ def _build_prompt(
     peers = ", ".join(f"@{candidate.handle}" for candidate in room.members if candidate.member_id != member.member_id)
     opening = [
         f'[Discussion: "{room.name}"] You are @{member.handle}, one participant '
-        f"with {peers or 'no other members'} and the user.", "", *_context_lines(context),
+        f"with {peers or 'no other members'} and the user.",
+        _routing_line(room, context or {}), "", *_context_lines(context),
         "New messages in this thread since your last turn (oldest first):"]
     addressed = (f"- The room lead @{assigned_by.handle} gave the user's message to you." if assigned_by
                  else f'- The scheduled job "{addressed_by_job}" addressed you.' if addressed_by_job

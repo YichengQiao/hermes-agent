@@ -12,10 +12,34 @@ The messaging gateway is the long-running process that connects Hermes to 20+ ex
 
 The authenticated canonical WebSocket exposes `groups.capabilities`, `groups.list`,
 `groups.state`, and `groups.log` with `session:read`; `groups.create`,
-`groups.rename`, and `groups.disband` require `session:control`. These reuse the
+`groups.rename`, `groups.context`, and `groups.disband` require `session:control`. These reuse the
 hosted-room metadata protocol in the owning authority's database. An explicit
 `profile` selector must resolve to that authority's home. Disband refuses rooms
 with unsettled driver work rather than bypassing Stop.
+
+An operator can change routing without opening Desktop. On the authenticated
+socket, call `groups.state` with the `room_id`. Read `result.context.routing`
+and match `result.context.lead_member_id` to `result.room.members[].member_id`.
+To make a member the lead, send these parameters to `groups.context` after
+the operator confirms the change.
+
+```json
+{
+  "room_id": "room-fixture",
+  "event_id": "assign-lead-42",
+  "purpose": "Review releases",
+  "notes": "Check the changelog",
+  "routing": "lead",
+  "lead_member_id": "reviewer"
+}
+```
+
+Use the room's actual member ID and copy the current `purpose` and `notes`
+from `result.context`. Sending empty strings clears those fields. Use a fresh
+`event_id` for each change and reuse it only to retry the same request.
+For `everyone` or `auto`, set `lead_member_id` to `""`. Read `groups.state`
+again to verify the saved settings. Reading the policy in a member turn
+does not grant `session:control`.
 
 This is **metadata management, not hosted-room inference**. The existing local
 hosted-room driver still uses legacy TUI session handlers; the canonical surface

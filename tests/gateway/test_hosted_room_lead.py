@@ -196,6 +196,40 @@ def test_scheduled_posts_and_thread_replies_keep_their_resolution(room_db):
     assert decision.task.seen_through_seq >= reply
 
 
+@pytest.mark.parametrize(("routing", "lead_id", "expected"), [
+    ("everyone", "", "everyone"),
+    ("lead", "member-ada", "lead (@ada"),
+    ("auto", "", "auto"),
+    ("lead", "former-seat", "everyone"),
+])
+def test_addressed_member_can_see_the_room_policy_even_when_routing_is_bypassed(
+    room_db, routing, lead_id, expected,
+):
+    _say(room_db, "@linus who answers if I don't mention anyone?")
+    plan = discussion.plan_next_task(
+        _room(room_db), _events(room_db), local_profiles=PROFILES,
+        room_context={"routing": routing, "lead_member_id": lead_id})
+    assert plan.reason == "member_turn" and plan.task.member.handle == "linus"
+    prompt = plan.task.payload["prompt"]
+    assert f"Room routing for new user threads without mentions: {expected}" in prompt
+    assert "The user directly addressed you" in prompt
+    assert "member-ada" not in prompt and "former-seat" not in prompt
+
+
+def test_member_sees_routing_as_of_the_message_even_after_a_settings_edit(room_db):
+    _lead_room(room_db)
+    seq = _say(room_db, "@grace who is the lead?")
+    original = _plan(room_db, seq).task
+    context.set_room_context(
+        room_db, placement="profile", room_id=ROOM_ID, event_id="edit", purpose="", notes="", routing="auto")
+    replay = _plan(room_db, seq).task
+    assert replay.identity == original.identity
+    assert "lead (@ada" in replay.payload["prompt"]
+    _finish(room_db, _plan(room_db, seq), "Ada assigns new questions.")
+    next_seq = _say(room_db, "@grace who handles new questions now?", event_id="u2", thread_id="t1")
+    assert "without mentions: auto" in _plan(room_db, next_seq).task.payload["prompt"]
+
+
 def test_everyone_routing_plans_exactly_as_a_room_without_settings(room_db):
     _say(room_db, "hello")
     plans = [discussion.plan_next_task(_room(room_db), _events(room_db), local_profiles=PROFILES, room_context=value)

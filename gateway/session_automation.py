@@ -799,7 +799,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         decision = AdmissionHold()
         row, created = store.admissions.admit(
             epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
-            request_id=identity, payload=payload, gate=gate,
+            request_id=identity, payload=payload, gate=gate or authority.gate_refusal,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision)
         # The replaced row, and whether this write inherited its stored hold (decided in that write).
@@ -872,7 +872,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
             decision = AdmissionHold()
             moved = admission_row(store.admissions.admit(
                 epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-                request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
+                request_id=row.request_id, payload=payload, gate=authority.gate_refusal,
                 inherits_hold_from=old.session_id, hold_result=decision)[0])
             return moved, decision.held
 

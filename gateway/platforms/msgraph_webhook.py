@@ -377,7 +377,7 @@ class MSGraphWebhookAdapter(BasePlatformAdapter):
                 row, _created = store.admissions.admit(
                     epoch=authority.epoch, principal_id='msgraph:' + route, session_id=ref.session_id,
                     request_id=event.message_id, payload={'text': event.text, 'native_text_v1': envelope},
-                    gate=authority.gate_refusal())
+                    gate=authority.gate_refusal)
                 return admission_row(row)
             # Off the owner loop and in admission order (``tracked_write``), committed before the
             # 202: a held SQLite writer must not freeze every session while Graph waits.

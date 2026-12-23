@@ -228,8 +228,8 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
 
     authority = types.SimpleNamespace(
         persistence=store, epoch=1, _mutation_tasks=set(), _retired=False,
-        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda: None,
-        gate_refusal=lambda: None,
+        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda *, claim: None,
+        gate_refusal=lambda *, claim: None,
         _stamp_claim=lambda ref, live, row: stamped.append(row) or row,
     )
     ref = types.SimpleNamespace(session_id="s1")
@@ -408,8 +408,8 @@ def test_api_turn_reopens_on_the_store_pool_while_default_is_saturated():
 
     authority = types.SimpleNamespace(
         persistence=store, epoch=1, _mutation_tasks=set(), _retired=False,
-        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda: None,
-        gate_refusal=lambda: None, physical_target=lambda ref: "phys", _stamp_claim=lambda ref, live, row: row)
+        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda *, claim: None,
+        gate_refusal=lambda *, claim: None, physical_target=lambda ref: "phys", _stamp_claim=lambda ref, live, row: row)
     ref = types.SimpleNamespace(session_id="s1")
 
     async def scenario():

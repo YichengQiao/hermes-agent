@@ -224,7 +224,7 @@ async def operation(authority, name, params, actor=None):
         store = authority_persistence(authority)
         receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
             epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
-            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
+            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal)[0]),
             then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
         return {'session_id': ref.session_id, 'admission_id': receipt.admission_id}
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:

@@ -6,6 +6,7 @@ API requests, etc.) and changes of sender or reply destination are FIFO boundari
 """
 import asyncio
 from copy import deepcopy
+from functools import partial
 
 from gateway import session_queue_hold
 from gateway.config import Platform
@@ -221,7 +222,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         # held while this write ran (``session_queue_hold``), goes back to the queue unstarted.
         if claimed:
             try:
-                authority._require_admission_open()
+                authority._require_admission_open(claim=True)
             except AuthorityRefusal:
                 await authority._return_claim(store, claimed)
                 raise
@@ -241,6 +242,6 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         return authority._stamp_claim(ref, live, row)
     followers = (prepared or {}).get('batch_ids', ())
     return await tracked_write(authority, lambda: store.admissions.claim(
-        epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
+        epoch=authority.epoch, session_id=ref.session_id, gate=partial(authority.gate_refusal, claim=True), head=head,
         **({'batch': followers} if followers else {})),
         then=stamp, runner=store.aio.call)

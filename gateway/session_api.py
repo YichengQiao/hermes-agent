@@ -221,7 +221,7 @@ def bind_api_steps(authority, session_id, *, hosted_dispatch=None, declared_key=
         # conflicting binding, declared key, row or route refuse; a row an earlier release stamped with
         # the caller's key is adopted (#139835) and a route a heal replacement holds is taken back. The
         # admission gate is decided in this thread right before the write.
-        persistence.bindings.bind_api(epoch=authority.epoch, binding=binding, gate=authority.gate_refusal(),
+        persistence.bindings.bind_api(epoch=authority.epoch, binding=binding, gate=authority.gate_refusal,
                                       walked_from=walked_from)
     yield write
     return restore_api_session(authority, session_id)

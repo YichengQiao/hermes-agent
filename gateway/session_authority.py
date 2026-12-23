@@ -328,24 +328,23 @@ class SessionAuthority:
         from gateway.session_retirement import touch_restored
         touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
 
-    def _require_admission_open(self, *, queue_only=False):
+    def _require_admission_open(self, *, queue_only=False, claim=False):
         """``queue_only``: the caller only COMMITS a queued row (never claims or runs it). A restart's
         after-turn wait accepts those (#139041): the row is durable FIFO input the next owner runs
-        exactly once, while this owner's claim path stays refused."""
-        if self.retiring:
+        exactly once, while this owner's claim path stays refused. External maintenance allows
+        claims of already committed input, but no new queue writes, even during restart wait."""
+        if self.retiring or (not claim and getattr(self.runner, '_external_drain_active', False) is True):
             raise AuthorityRefusal('runtime_draining')
         if self.runner._draining:
             from gateway.drain_control import restart_wait_open
             if not (queue_only and restart_wait_open(self.runner)):
                 raise AuthorityRefusal('runtime_draining')
 
-    def gate_refusal(self, check=None, *, queue_only=False):
-        """The admission gate as the ``gate`` an admission or claim verb takes, decided when this is called
-        (callers call it in the write's own thread right before the verb): the refusal
-        ``_require_admission_open`` (then *check*, a route fence) raises now, else None. A drain that
-        begins after this returns does not refuse the write."""
+    def gate_refusal(self, check=None, *, queue_only=False, claim=False):
+        """Pass the callable to storage to recheck drain state after waiting for the writer.
+        Run optional route checks separately before entering the transaction."""
         try:
-            self._require_admission_open(queue_only=queue_only)
+            self._require_admission_open(queue_only=queue_only, claim=claim)
             if check is not None:
                 check()
         except AuthorityRefusal as exc:
@@ -922,7 +921,7 @@ class SessionAuthority:
                                              request_id=request_id, payload=payload, raw=raw)
             # A /retry re-send's rewrite runs inside the admission's own write; an exact replay runs no rewrite.
             row, created = store.admissions.admit(epoch=self.epoch, principal_id=principal_id, session_id=session_id,
-                                                  request_id=request_id, payload=payload, gate=self.gate_refusal(fence),
+                                                  request_id=request_id, payload=payload, gate=self.gate_refusal(fence) or self.gate_refusal,
                                                   rewrite=rewrite.rewrite if rewrite is not None else None)
             if rewrite is not None:
                 rewrite.applied = created
@@ -1111,7 +1110,7 @@ class SessionAuthority:
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,
                     request_id=request.request_id, payload=payload,
                     intent='redirect' if request.interrupt_admission_id else request.intent,
-                    gate=self.gate_refusal(queue_only=queue_only), replaces=replaces, supersedes=supersedes,
+                    gate=partial(self.gate_refusal, queue_only=queue_only), replaces=replaces, supersedes=supersedes,
                     api_target=api_target, hosted=hosted, resumes_hold=bool(resumes_hold), hold_result=decision)
                 return admission_row(row), created, decision.kept
             except Exception:
@@ -1649,7 +1648,7 @@ class SessionAuthority:
                 # a claim now would hand this row to its busy path and settle it unrun. The head
                 # waits queued, as main's pending slot did; /stop and /new still cancel it.
                 return 'classic_busy', first
-            self._require_admission_open()
+            self._require_admission_open(claim=True)
             row = await claim_ready(self, store, ref, live, prepared, batch)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.

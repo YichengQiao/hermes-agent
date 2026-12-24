@@ -219,6 +219,51 @@ def test_repeat_after_compaction_never_points_at_a_dropped_result(left, kept):
     assert "3rd consecutive identical call" in third  # the loop count survives the boundary
 
 
+def test_compaction_tracks_the_wrapped_row_and_does_not_revive_a_lost_copy(monkeypatch):
+    from agent.context_compressor import ContextCompressor
+    from agent.conversation_compression import compress_context
+    from agent.tool_dispatch_helpers import make_tool_result_message
+    from tests.agent.test_compression_attempt_telemetry import _Agent, _messages
+
+    client = _fake_agent()
+    engine = ContextCompressor(model="test/model", config_context_length=100_000, quiet_mode=True)
+    agent = _Agent(engine)
+    agent._tool_guardrails = client._tool_guardrails
+    args = {"url": "https://example.org"}
+    body = client._append("web_extract", args, _BIG, tool_call_id="c1")
+    row = make_tool_result_message("web_extract", body, "c1")
+    assert row["content"] != body and body in row["content"]
+
+    def compact(original, kept):
+        monkeypatch.setattr(engine, "compress", lambda *a, **kw: [kept.copy()])
+        result, _ = compress_context(agent, [*_messages(), original], "system", approx_tokens=75_000, force=True)
+        assert [m["content"] for m in result if m.get("tool_call_id") == "c1"] == [kept["content"]]
+
+    compact(row, row)
+    assert "tool_call_id c1" in client._append("web_extract", args, _BIG, tool_call_id="c2")
+    excerpt = {**row, "content": "[excerpt]"}
+    compact(row, excerpt)
+    compact(excerpt, excerpt)
+    assert client._append("web_extract", args, _BIG, tool_call_id="c3").startswith(_BIG)
+
+
+@pytest.mark.parametrize("first_size", [IDENTICAL_RESULT_STUB_MIN_CHARS - 1, IDENTICAL_RESULT_STUB_MIN_CHARS + 1])
+def test_replacement_with_different_execution_count_becomes_the_reference(first_size):
+    from agent.conversation_compression import _reset_read_dedup_caches
+
+    agent, args = _fake_agent(), {"code": "print(data)"}
+    template = '{"kernel":{"execution_count":%s},"stdout":"%s"}'
+    padding = "x" * (first_size - len(template % (9, "")))
+    first, replacement = template % (9, padding), template % (10, padding)
+    agent._append("execute_code", args, first, tool_call_id="c1")
+    _reset_read_dedup_caches("t", agent=agent, messages=[])
+    assert agent._append("execute_code", args, replacement, tool_call_id="c2") == replacement
+    history = [{"role": "tool", "tool_call_id": "c2", "content": replacement}]
+    _reset_read_dedup_caches("t", agent=agent, messages=history)
+    third = agent._append("execute_code", args, replacement, tool_call_id="c3")
+    assert "tool_call_id c2" in third and "3rd consecutive identical call" in third
+
+
 def test_no_stub_below_min_chars():
     agent = _fake_agent()
     small = "x" * (IDENTICAL_RESULT_STUB_MIN_CHARS - 1)

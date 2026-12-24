@@ -589,11 +589,12 @@ class ToolCallGuardrailController:
             kind = "identical_success_streak"
 
         stub = None
-        if is_plain_str and count >= 2 and not failed and len(result) >= IDENTICAL_RESULT_STUB_MIN_CHARS:
+        if is_plain_str and count >= 2 and not failed:
             if self._identical_streak_body_dropped:  # deliver this one whole; later repeats refer to it
                 self._identical_streak_body_dropped = False
                 self._identical_streak_first_call_id = tool_call_id or ""
-            else:
+                self._identical_streak_result_len = len(result)
+            elif len(result) >= IDENTICAL_RESULT_STUB_MIN_CHARS:
                 stub = self._build_result_reference_stub(tool_name, args)
         if steer is not None:
             notice = toolguard_note(steer)  # the steer supersedes the advisory notice it escalates
@@ -633,22 +634,33 @@ class ToolCallGuardrailController:
                 return period, laps
         return None
 
-    def release_dropped_result(self, messages: list[dict[str, Any]] | None = None) -> None:
+    def release_dropped_result(
+        self, messages: list[dict[str, Any]] | None = None, *, before: list[dict[str, Any]] | None = None,
+    ) -> None:
         """After context reduction: when the result a stub would name is no longer whole in *messages*
         (None: nothing earlier is replayed), the next identical one is delivered whole. A result saved to
         a file keeps its stub, which names the file. Loop counters are kept, so repeating a call across
         compactions is still steered."""
         first_id = self._identical_streak_first_call_id
         sig, size = self._identical_streak_sig, self._identical_streak_result_len
-        if sig is None or size < IDENTICAL_RESULT_STUB_MIN_CHARS or first_id in self._persisted_result_paths:
+        if sig is None or self._identical_streak_body_dropped or first_id in self._persisted_result_paths:
             return
-        # The guard may append guidance to the original result. Compare the body, not just its size.
-        self._identical_streak_body_dropped = not any(
-            m.get("role") == "tool" and m.get("tool_call_id") == first_id
-            and isinstance(m.get("content"), str) and len(m["content"]) >= size
-            and _result_hash(m["content"][:size], sig.tool_name) == self._identical_streak_result_hash
-            for m in messages or () if first_id and isinstance(m, dict)
-        )
+
+        def body(rows):
+            return next((m.get("content") for m in reversed(rows or ()) if first_id and isinstance(m, dict)
+                         and m.get("role") == "tool" and m.get("tool_call_id") == first_id), None)
+
+        # Wrapping, redaction and budget enforcement happen after observe_call. Compare the
+        # actual transcript rows when available. An unchanged excerpt cannot revive a lost copy.
+        kept = body(messages)
+        if before is not None:
+            self._identical_streak_body_dropped = not isinstance(kept, str) or kept != body(before)
+        else:
+            # With only the new history, ignore guidance appended after the original body.
+            self._identical_streak_body_dropped = not (
+                isinstance(kept, str) and len(kept) >= size
+                and _result_hash(kept[:size], sig.tool_name) == self._identical_streak_result_hash
+            )
 
     def record_persisted_result(self, tool_call_id: str, file_path: str) -> None:
         """Remember the spillover path a persisted result was saved to."""

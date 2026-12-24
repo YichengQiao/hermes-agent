@@ -3217,12 +3217,11 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
             )
 
 
-def _reset_read_dedup_caches(task_id: str, *, session_id: str = "", agent: Any = None, messages: Any = None) -> None:
-    """Reset file, skill and frame dedup after compaction, retaining mtimes but not stale result references.
-    The first reread can restore missing content; later reads still deduplicate (#84857)."""
+def _reset_read_dedup_caches(task_id: str, *, session_id: str = "", agent: Any = None, messages=None, before=None) -> None:
+    """Reset file, skill and frame dedup after compaction, keeping mtimes and references to intact results (#84857)."""
     if agent is not None:
         with contextlib.suppress(Exception):
-            agent._tool_guardrails.release_dropped_result(messages)
+            agent._tool_guardrails.release_dropped_result(messages, before=before)
     with contextlib.suppress(Exception):
         from tools.builtin.files.tracking import reset_file_dedup
         reset_file_dedup(task_id)
@@ -4088,7 +4087,8 @@ def compress_context(
         agent._last_compression_outcome = (
             committed_outcome if lifecycle.history_kept or commit.old_session_id else CompressionOutcome("commit_failed"))
         if lifecycle.history_kept:
-            _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", agent=agent, messages=compressed)
+            _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", agent=agent,
+                                     messages=compressed, before=effect_messages_before)
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
         _emit_compression_attempt_telemetry(
             agent, started_at=attempt.started_at, commit_status=lifecycle.commit_status, split_status=split_status,

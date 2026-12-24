@@ -141,11 +141,11 @@ def test_native_checkpoint_rearms_read_dedup(served, monkeypatch):
 
     released = []  # the identical-result guard is told too, with no history to look in
     monkeypatch.setattr("agent.tool_guardrails.ToolCallGuardrailController.release_dropped_result",
-                        lambda self, messages=None: released.append(messages))
+                        lambda self, messages=None, *, before=None: released.append((messages, before)))
 
     result = _run(agent, served, monkeypatch)
 
-    assert released == [None]
+    assert released == [(None, None)]
     re_view = [m for m in result["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_view"]
     assert re_view and "Do the demo steps." in re_view[-1]["content"]
     assert _dedup_state()[1] is False  # the file read served before the checkpoint is off the wire too

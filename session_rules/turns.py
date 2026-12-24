@@ -598,10 +598,24 @@ def _is_context_summary_message(message: Any) -> bool:
     """Return True for summary handoff messages by metadata or content."""
     if not isinstance(message, dict):
         return False
-    # Paraphrased echoes are model output; a user pasting the marker stays a user turn.
-    return _has_compressed_summary_metadata(message) or _is_context_summary_content(
-        message.get("content"), paraphrased=_may_carry_paraphrased_handoff(message)
-    )
+    if _has_compressed_summary_metadata(message):
+        return True
+    # Tool results can contain an entire transcript, down to a verbatim handoff and replay.
+    if message.get("role") == "tool":
+        return False
+    text = _content_text_for_contains(message.get("content")).lstrip()
+    kind = classify_summary_content(text, paraphrased=_may_carry_paraphrased_handoff(message))
+    if kind != "merged":
+        return kind is not None
+    # A summary merged into a notification would lead it, ahead of the notification banner.
+    if message.get("role") == "user" and text.startswith(_BACKGROUND_PROCESS_NOTIFICATION_PREFIX):
+        return False
+    # The writer opens a row with the prior-context header. Alternation repair can put a
+    # reply and a newline before it. An inline quote cannot be that join. Older carriers
+    # without the opening header still use the delimiter alone.
+    prior = text.partition(_MERGED_SUMMARY_DELIMITER)[0]
+    return (_MERGED_PRIOR_CONTEXT_HEADER not in prior or prior.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
+            or "\n" + _MERGED_PRIOR_CONTEXT_HEADER in prior)
 
 
 def _may_carry_paraphrased_handoff(message: Mapping[str, Any]) -> bool:

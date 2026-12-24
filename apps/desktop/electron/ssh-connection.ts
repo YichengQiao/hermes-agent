@@ -848,7 +848,10 @@ class SshConnection {
 
     if (err?.kind !== 'superseded') {
       const code = raw && typeof raw === 'object' && 'code' in raw ? String(raw.code) : '?'
-      const stderr = String(sshCloseStderr(raw)).trim().slice(-500) || '(empty)'
+      // A browser challenge can include a one-time URL even when ssh exits immediately.
+      const stderr = err.kind === SSH_ERROR.INTERACTIVE_AUTH
+        ? '(interactive check required)'
+        : String(sshCloseStderr(raw)).trim().slice(-500) || '(empty)'
 
       this._logLine(
         `connect to ${target(this.user, this.host)}:${this.port} failed ` +
@@ -904,12 +907,14 @@ class SshConnection {
       }
     }
 
-    if (await this.isAlive({ signal })) {
+    // Only a multiplexed connection has a master to reuse. For a standalone
+    // connection isAlive() would run the same probe below and discard its error.
+    if (this._mux && (await this.isAlive({ signal }))) {
       // -O check passing is not proof the master works: a ControlPersist master
       // can survive a failed teardown with wedged channels (observed on macOS
       // after a mode switch — check succeeds, every exec times out). Verify with
       // a real exec before trusting it; on failure, evict and dial fresh.
-      if (!this._mux || (await this._verifyMuxChannel({ signal }))) {
+      if (await this._verifyMuxChannel({ signal })) {
         this._opened = true
 
         return

@@ -670,6 +670,58 @@ test('SSH probe never creates or closes a ControlMaster', async () => {
   assert.ok(!args.some(value => /Control(?:Master|Path|Persist)/.test(value)))
 })
 
+const browserCheck = 'To authenticate, visit: https://login.tailscale.com/a/example-one-time-check'
+
+test.each([
+  { name: 'pending browser check', first: { hang: true, stderr: browserCheck }, kind: SSH_ERROR.INTERACTIVE_AUTH },
+  { name: 'closed browser check', first: { code: 255, stderr: browserCheck }, kind: SSH_ERROR.INTERACTIVE_AUTH },
+  { name: 'key rejected', first: { code: 255, stderr: 'Permission denied (publickey).' }, kind: SSH_ERROR.AUTH_FAILED },
+  { name: 'changed host key', first: { code: 255, stderr: 'Host key verification failed.' }, kind: SSH_ERROR.HOST_KEY_CHANGED },
+  { name: 'silent timeout', first: { hang: true }, kind: SSH_ERROR.TIMEOUT }
+])('no-mux: one classified probe per open for $name', async ({ first, kind }) => {
+  // A second attempt would time out and hide the original diagnosis (#173825).
+  const spawnFn = scriptedSpawn([first, { hang: true }])
+  const logs: string[] = []
+  const conn = new SshConnection(
+    { host: 'box', user: 'me' },
+    { spawnFn, mux: false, connectTimeoutMs: 25, rememberLog: line => logs.push(line) }
+  )
+
+  await assert.rejects(conn.open(), (err: any) => {
+    assert.equal(err.kind, kind)
+    assert.doesNotMatch(err.message, /example-one-time-check/)
+
+    return true
+  })
+  assert.equal(spawnFn.calls.length, 1)
+  assert.equal(spawnFn.calls[0].at(-1), 'exit 0')
+  assert.equal(logs.filter(line => line.includes('connecting (no-mux)')).length, 1)
+  assert.equal(logs.filter(line => line.includes(`failed (kind=${kind},`)).length, 1)
+  assert.doesNotMatch(logs.join('\n'), /example-one-time-check/)
+})
+
+test('no-mux: a silent timeout leaves the next attempt for an explicit retry', async () => {
+  const spawnFn = scriptedSpawn([{ hang: true }, { code: 0 }])
+  const conn = new SshConnection({ host: 'box' }, { spawnFn, mux: false, connectTimeoutMs: 25 })
+
+  await assert.rejects(conn.open(), { kind: SSH_ERROR.TIMEOUT })
+  await conn.open()
+  assert.equal(spawnFn.calls.length, 2)
+})
+
+test('no-mux: a cancelled probe stops without another attempt or a failure diagnostic', async () => {
+  const spawnFn = scriptedSpawn([{ hang: true }])
+  const logs: string[] = []
+  const conn = new SshConnection({ host: 'box' }, { spawnFn, mux: false, rememberLog: line => logs.push(line) })
+  const controller = new AbortController()
+  const pending = conn.open({ signal: controller.signal })
+  controller.abort()
+
+  await assert.rejects(pending, { kind: 'superseded' })
+  assert.equal(spawnFn.calls.length, 1)
+  assert.ok(!logs.some(line => line.includes('failed (kind=')))
+})
+
 test('no-mux: open() classifies auth failure', async () => {
   const spawnFn = scriptedSpawn([{ code: 255, stderr: 'me@box: Permission denied (publickey).' }])
   const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: false })

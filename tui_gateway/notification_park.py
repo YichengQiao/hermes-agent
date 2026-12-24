@@ -57,9 +57,16 @@ class Passed:
             self._scope, self._verdicts = scope, {}
 
     def add(self, evt: dict) -> None:
-        now = time.monotonic()
-        self._verdicts = {key: verdict for key, verdict in self._verdicts.items() if verdict[1] > now}
-        self._verdicts[id(evt)] = (evt, now + RECHECK_SECONDS)
+        # Renewals go last so the first entry always has the earliest deadline.
+        self._verdicts.pop(id(evt), None)
+        self._verdicts[id(evt)] = (evt, time.monotonic() + RECHECK_SECONDS)
+
+    def expire(self) -> None:
+        """Release delivered results even if no new event ever arrives."""
+        if self._verdicts:
+            now = time.monotonic()
+            if next(iter(self._verdicts.values()))[1] <= now:
+                self._verdicts = {key: verdict for key, verdict in self._verdicts.items() if verdict[1] > now}
 
     def __contains__(self, evt: dict) -> bool:
         verdict = self._verdicts.get(id(evt))

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import collections
 import threading
+import weakref
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,3 +146,41 @@ def test_a_waiting_notification_costs_nothing_and_reaches_its_owner_once_in_orde
     assert [text.count(evt["output"]) for evt in events] == [1, 1, 1]
     assert sorted(events, key=lambda evt: text.index(evt["output"])) == events
     assert process_registry.completion_queue.empty() and notification_park.parked() == []
+
+
+def test_parked_result_follows_stored_lineage_at_expiry_then_is_released(pollers, tmp_path, monkeypatch):
+    """Another process updates the profile store without rotating any live key."""
+    start, _stop, passes, work, turns, _started = pollers
+    now = 0.0
+    monkeypatch.setattr(notification_park, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(notification_park, "RECHECK_SECONDS", 5.0)
+    home = tmp_path / "mine"
+    home.mkdir()
+    with open_persistence(profile_scope(home=home)) as db:
+        db.sessions.create(NewSession(session_id="parent", source="tui", model="m"))
+
+    class Result(dict):
+        pass
+
+    event = Result(type="completion", session_id="proc_late", session_key="parent", task_id="parent",
+                   owner_task_id="parent", command="make", exit_code=0, output="LATE_RESULT")
+    result = weakref.ref(event)
+    assert notification_park.park(event)
+    del event
+    start("owner", "tip", "mine")
+    passes(2)
+    assert work["store opens"] and notification_park.parked() == [result()]
+    with open_persistence(profile_scope(home=home)) as db:
+        db.sessions.end("parent", "compression")
+        db.sessions.create(NewSession(session_id="tip", source="tui", model="m", parent_session_id="parent"))
+        db.messages.append("tip", NewMessage(role="user", content="later"))
+
+    work["store opens"] = 0
+    now = 4.9
+    passes(2)
+    assert work["store opens"] == 0 and not turns
+    now = 5.0
+    passes(3)
+    assert len(turns) == 1 and turns[0][0] == "owner" and turns[0][1].count("LATE_RESULT") == 1
+    assert notification_park.parked() == [] and process_registry.completion_queue.empty()
+    assert result() is None  # no later notification should be needed to release the payload

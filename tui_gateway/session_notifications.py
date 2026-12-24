@@ -1036,6 +1036,8 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
         # owner session stays protected from the reapers (it is in neither the queue nor ``running`` meanwhile).
         # Addressed events parked while their owner was not live (notification_park): once this session proves it
         # owns one, it is this session's to deliver, ahead of the shared queue.
+        foreign.expire()
+        waiting.expire()
         if not queue.empty() or notification_park.parked():
             scope = _notif_ownership_scope(sid, session)
             foreign.refresh(scope)

@@ -19,6 +19,7 @@ from gateway.session_results import admission_result
 from persistence.authority.vocabulary import STEERING
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal
+from utils import safe_json_loads
 
 api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=None)
 _SETTINGS_PREFIX = 'gateway.api.settings.v1.'
@@ -47,7 +48,13 @@ class AdmissionQueued(AuthorityRefusal):
 
 def api_settings(authority, ref):
     saved = authority_persistence(authority).state_meta.get(_SETTINGS_PREFIX + ref.session_id)
-    return json.loads(saved) if saved else {}
+    if saved is None:
+        return {}
+    settings = safe_json_loads(saved)
+    if not isinstance(settings, dict):
+        # Falling back to defaults could drop a saved room execution policy.
+        raise AuthorityRefusal('storage_unavailable', field='api_settings')
+    return settings
 
 
 def check_api_turn(authority, ref, payload):

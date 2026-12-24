@@ -90,6 +90,35 @@ def test_api_author_is_admission_scoped_not_session_identity(api, owner):
     assert seen == [row['payload']['api_turn_v1']['turn_author'], None]
 
 
+@pytest.mark.parametrize('saved', ['{bad', '[1, 2]', 'null', '""', ''])
+def test_internal_turn_refuses_unreadable_saved_settings(api, owner, saved):
+    from gateway.session_api_turn import prepare_api_execution
+    from persistence.core.errors import AuthorityRefusal
+
+    _, ref, row = admit_api_turn(api, session_id='saved-settings', user_message='hello',
+                                 conversation_history=[], session_history_delivery='full')
+    key = 'gateway.api.settings.v1.' + ref.session_id
+    owner.persistence.state_meta.set(key, saved)
+
+    with pytest.raises(AuthorityRefusal) as exc:
+        prepare_api_execution(owner, ref, {'text': 'follow-up'})
+    assert exc.value.reason == 'storage_unavailable'
+    assert exc.value.field == 'api_settings'
+    assert owner.persistence.state_meta.get(key) == saved
+    # An admitted request carries its own settings and can still run.
+    assert prepare_api_execution(owner, ref, row['payload'])['settings']['session_history_delivery'] == 'full'
+
+
+def test_internal_turn_uses_saved_settings_when_present(api, owner):
+    from gateway.session_api_turn import api_settings, prepare_api_execution
+    from gateway.session_contract import SessionRef
+
+    assert api_settings(owner, SessionRef(owner.profile_id, 'new-session')) == {}
+    _, ref, _ = admit_api_turn(api, session_id='saved-settings', user_message='hello',
+                               conversation_history=[], session_history_delivery='full')
+    assert prepare_api_execution(owner, ref, {'text': 'follow-up'})['settings']['session_history_delivery'] == 'full'
+
+
 def test_persisted_owner_scope_is_private_strict_and_legacy_safe(api, owner):
     from gateway.platforms.api_server_authority_runs import run_projection
     from gateway.session_api_turn import owns_api_run, prepare_api_execution

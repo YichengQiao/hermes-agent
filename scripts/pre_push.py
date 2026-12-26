@@ -25,9 +25,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -47,6 +49,8 @@ from scripts.code_health.scope import (
     select_fast_guards as _select_fast_guards,
 )
 
+# scripts/check allows 900s per parallel checker. Leave room for setup and reporting.
+_CHECK_TIMEOUT = 1200
 _ARCHIVE_SUFFIXES = (".tar.gz", ".tgz")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Blocking checks in scripts/check that the fast pre-push path covers (scoped or trigger-gated).
@@ -145,6 +149,7 @@ class CheckJob:
     label: str
     argv: tuple[str, ...]
     cwd: Path
+    timeout: float = 300
 
 
 def _is_zero_sha(sha: str | None) -> bool:
@@ -525,7 +530,7 @@ def plan_checks(
         guards_argv = [sys.executable, str(repo / "scripts/check"), "--only", ",".join(guards)]
         if base != _EMPTY_TREE:
             guards_argv.extend(["--base", base])
-        jobs.append(CheckJob(f"fast guards ({','.join(guards)})", tuple(guards_argv), repo))
+        jobs.append(CheckJob(f"fast guards ({','.join(guards)})", tuple(guards_argv), repo, timeout=_CHECK_TIMEOUT))
 
     js_jobs, notes = _plan_js_jobs(
         repo, changed, existing_set, base, has_js_tools=has_js_tools, oxlint_bin=oxlint_bin
@@ -534,22 +539,62 @@ def plan_checks(
     return jobs, notes
 
 
-def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob, int, str, float]:
+def _communicate(proc: subprocess.Popen, timeout: float, cancelled: Event | None) -> tuple[str, str]:
+    """The pool's main thread receives Ctrl-C. Let workers notice before executor shutdown waits for them."""
+    if cancelled is None:
+        return proc.communicate(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while not cancelled.is_set():
+        try:
+            return proc.communicate(timeout=min(1.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
+    raise CancelledError
+
+
+def _run_job(job: CheckJob, env: dict[str, str] | None = None, *,
+             cancelled: Event | None = None) -> tuple[CheckJob, int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        list(job.argv),
-        cwd=job.cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
-    elapsed = time.monotonic() - t0
-    return job, proc.returncode, (proc.stdout + proc.stderr).strip(), elapsed
+    with ExitStack() as tree:
+        flags = 0
+        if sys.platform == "win32":
+            import _winapi
+            from hermes_cli import update_lock
+
+            # Assign before the child can launch a worker. The job outlives an intermediate launcher.
+            handle = update_lock.new_kill_on_close_job(0)
+            tree.callback(_winapi.CloseHandle, handle)
+            flags = update_lock.CREATE_SUSPENDED
+
+        proc = subprocess.Popen(
+            job.argv, cwd=job.cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            start_new_session=sys.platform != "win32", creationflags=flags,
+        )
+        try:
+            if sys.platform == "win32":
+                update_lock.assign_to_job(handle, proc)
+                update_lock.resume_suspended_child(proc)
+            stdout, stderr = _communicate(proc, job.timeout, cancelled)
+        except BaseException as exc:
+            if sys.platform == "win32":
+                tree.close()
+                proc.kill()  # also covers a suspended child whose job assignment failed
+            else:
+                from hermes_cli._subprocess_compat import kill_process_tree
+
+                kill_process_tree(proc, grace=0.5)
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired as drain:
+                stdout = (drain.output or b"").decode("utf-8", "replace")
+                stderr = (drain.stderr or b"").decode("utf-8", "replace")
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
+            output = f"{job.label} timed out after {job.timeout:g}s\n{stdout}{stderr}"
+            return job, 124, output.strip(), time.monotonic() - t0
+    return job, proc.returncode, (stdout + stderr).strip(), time.monotonic() - t0
 
 
 def _execute_jobs(
@@ -565,8 +610,12 @@ def _execute_jobs(
             print(f"{job.label}: {' '.join(job.argv)}")
         return 0
     workers = min(len(jobs), max(os.cpu_count() or 1, 2))
+    cancelled = Event()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda j: _run_job(j, env=env), jobs))
+        try:
+            results = list(pool.map(lambda j: _run_job(j, env=env, cancelled=cancelled), jobs))
+        finally:
+            cancelled.set()
     failed = [r for r in results if r[1] != 0]
     for job, code, output, elapsed in results:
         tag = "FAIL" if code != 0 else "ok"
@@ -753,15 +802,10 @@ def _judge_commit_snapshot(
         else:
             run_env = {k: v for k, v in os.environ.items() if k not in ("GIT_INDEX_FILE", "GIT_WORK_TREE")}
             run_env["GIT_DIR"] = git_dir
-            proc = subprocess.run(
-                check_argv,
-                cwd=tree_dir,
-                env=run_env,
-                stdin=subprocess.DEVNULL,
-                timeout=900,
-                check=False,
-            )
-            check_rc = proc.returncode
+            job = CheckJob("snapshot check", tuple(check_argv), tree_dir, timeout=_CHECK_TIMEOUT)
+            _, check_rc, output, _ = _run_job(job, env=run_env)
+            if output:
+                print(output)
         js_rc = _run_snapshot_js_lane(repo, tree_dir, git_dir, index_file, effective_base, changed, dry_run=dry_run)
         return check_rc if check_rc != 0 else js_rc
 

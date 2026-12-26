@@ -209,7 +209,7 @@ def test_a_committed_proactive_prune_resets_the_live_agents_guard():
     """The post-tool prune arm is the third content-loss boundary (#146217): upstream moved the dedup
     reset inside ``_proactive_tool_result_prune``, so the guard reset must travel with it or the very
     reload the demoted results ask for keeps counting as a replay."""
-    from agent.turn_preflight import _proactive_tool_result_prune
+    from agent.compaction.turn_preflight import _proactive_tool_result_prune
 
     c = _controller()
     for window in range(3):
@@ -232,7 +232,7 @@ def test_a_committed_proactive_prune_resets_the_live_agents_guard():
 def test_a_no_op_proactive_prune_keeps_the_window_evidence():
     """Nothing left the transcript, so nothing invalidates the guard's window: a no-op prune must not
     hand a repeat-loop a free reset."""
-    from agent.turn_preflight import _proactive_tool_result_prune
+    from agent.compaction.turn_preflight import _proactive_tool_result_prune
 
     c = _controller()
     for window in range(3):

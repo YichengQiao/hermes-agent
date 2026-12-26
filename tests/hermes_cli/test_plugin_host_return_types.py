@@ -211,3 +211,36 @@ def test_hosted_context_engine_clone_is_an_independent_engine(tmp_path, monkeypa
         assert clone.compress_options == {"current_tokens": 900, "focus_topic": "auth", "force": True}
     finally:
         _shutdown(manager)
+
+
+@pytest.mark.platforms("any")
+def test_hosted_context_engine_adopts_overflow_limit_and_resets_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.compaction.session_host import agent_compaction_session, reset_engine_compaction_session
+    from agent.turn_overflow import _adopt_provider_context_limit
+
+    _home_with_plugin(tmp_path, monkeypatch, "hostledger", CONTEXT_ENGINE_PLUGIN)
+    manager = _load("hostledger")
+    try:
+        shared = manager._context_engine
+        assert shared is not None
+        shared.update_model(model="ledger", context_length=200_000)
+        engine = shared.clone_for_agent()
+        agent = SimpleNamespace(context_compressor=engine, model="ledger", provider="custom", api_mode="chat",
+                                base_url="https://example.invalid", log_prefix="", _buffer_vprint=lambda *_: None)
+        state = SimpleNamespace(agent=agent, approx_tokens=180_000)
+
+        limit = _adopt_provider_context_limit(state, "maximum context length is 96000 tokens", 200_000)
+
+        assert limit == engine.context_length == 96_000
+        assert shared.context_length == 200_000
+        session = agent_compaction_session(agent)
+        assert session.policy.context_length == 96_000
+        assert session.policy.threshold == engine.threshold_tokens
+        assert session.last_prompt_tokens == 180_000
+        assert shared.compaction_session.last_prompt_tokens == 0
+        reset_engine_compaction_session(engine)
+        assert session.last_prompt_tokens == 0
+    finally:
+        _shutdown(manager)

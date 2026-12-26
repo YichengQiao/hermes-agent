@@ -904,6 +904,14 @@ class PluginHost:
         for name, meta in (ref.get("methods") or {}).items():
             namespace[name] = _method_proxy(host, slot, name, meta, declared_return(base, name))
 
+        # A CompactionSession cannot cross the wire. Inherit both the property and its
+        # reset on each engine proxy, while the plugin still owns the live window sizes.
+        if "compaction_session" in live:
+            from agent.context_engine.contract import ContextEngine
+            if base is ContextEngine:
+                live.remove("compaction_session")
+                namespace.pop("reset_compaction_session", None)
+
         def __getattribute__(self_: Any, name: str) -> Any:
             if name in live:
                 return host.obj_getattr(slot, name, declared_return(base, name))

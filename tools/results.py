@@ -597,7 +597,9 @@ def _archive_stub_path(host_path: str) -> str | None:
     if _archive_backend() != "local":
         from terminal_backends.credential_files import to_agent_visible_cache_path
 
-        return to_agent_visible_cache_path(host_path)
+        visible = to_agent_visible_cache_path(host_path)
+        # With no mapping the backend returns the native host path, even on Windows.
+        return PurePath(host_path).as_posix() if visible == host_path else visible
     rel = Path(host_path).relative_to(get_hermes_home())
     return f"{PurePath(display_hermes_home()).as_posix()}/{rel.as_posix()}"
 
@@ -805,7 +807,7 @@ def archive_compaction_drops(
 ARCHIVE_LIST_HEADING = "Archived tool output (exact originals; read_file a path to recover one):"
 # Exactly what archive_list_for_summary appends: the heading, then only "- <path>/cache/pruned/<name>" lines.
 _ARCHIVE_LIST_BLOCK_RE = re.compile(
-    r"\n*" + re.escape(ARCHIVE_LIST_HEADING) + r"(?:\n- [^\n]*cache/pruned/[A-Za-z0-9_.-]+)+(?=\n|$)")
+    r"\n*" + re.escape(ARCHIVE_LIST_HEADING) + r"(?:\n- [^\n]*cache(?:/pruned/|\\pruned\\)[A-Za-z0-9_.-]+)+(?=\n|$)")
 
 
 def strip_archive_list(summary: str) -> str:

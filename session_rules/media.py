@@ -46,16 +46,16 @@ def admission_media_references(payload):
 
 # Every pointer form of a spill archive (host path, ``~``-relative, in-container mount) carries the
 # ``spillover/<name>`` segment, with either separator (Windows paths are backslashed, JSON-escaped inside
-# structured content); sandbox-fallback ``hermes-results/<name>`` pointers do not. Prune stubs always
-# render ``cache/pruned/<name>`` (posix display path), so that segment is required.
+# structured content); sandbox-fallback ``hermes-results/<name>`` pointers do not. Older Windows
+# handoffs could list a native cache path when the backend had no sandbox mapping.
 SPILLOVER_SUBDIR = 'cache/spillover'
 PRUNED_SUBDIR = 'cache/pruned'  # originals of tool results the proactive prune shortened
 _ARCHIVE_NAME_RES = {
     SPILLOVER_SUBDIR: re.compile(r"spillover(?:/|\\+)([A-Za-z0-9_.-]+)"),
-    PRUNED_SUBDIR: re.compile(r"cache/pruned/([A-Za-z0-9_.-]+)"),
+    PRUNED_SUBDIR: re.compile(r"cache(?:/pruned/|\\+pruned\\+)([A-Za-z0-9_.-]+)"),
 }
-# The substrings every row holding an archive pointer contains: the store's prefilter.
-ARCHIVE_POINTER_MARKERS = ('spillover', 'cache/pruned/')
+# Prefilter once per directory name regardless of separator. The regexes check the full reference.
+ARCHIVE_POINTER_MARKERS = ('spillover', 'pruned')
 
 
 def archive_refs_in_text(*texts) -> set:

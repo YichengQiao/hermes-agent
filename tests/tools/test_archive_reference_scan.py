@@ -34,6 +34,24 @@ def _old_archives(home):
     return archive_dir
 
 
+def test_sweep_keeps_windows_archive_paths_from_older_handoffs(tmp_path):
+    """A backend without a cache mapping used to put the native host path in the summary."""
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession("s1", "cli"))
+        store.messages.append_batch("s1", [
+            NewMessage("user", "Archived tool output\n" + r"- C:\Hermes Data\cache\pruned\0.json"),
+            NewMessage("assistant", "short", api_content=r"D:\cache\pruned\20000.json"),
+            NewMessage("user", [{"type": "text", "text": r"C:\cache\pruned\escaped.json"}]),
+            NewMessage("user", r"C:\notes\pruned\orphan.json"),
+        ])
+    archive_dir = _old_archives(tmp_path)
+    assert referenced_archive_refs(tmp_path) == {
+        "cache/pruned/0.json", "cache/pruned/20000.json", "cache/pruned/escaped.json",
+    }
+    assert _sweep_archive_dir(archive_dir, time.time() - 3600) == 1
+    assert {p.name for p in archive_dir.iterdir()} == {"0.json", "20000.json"}
+
+
 def test_sweep_removes_only_unreferenced_files_past_the_old_row_cap(busy_home):
     """Past 20,000 referencing rows the set is still read whole, so an orphan is swept and referenced files stay."""
     assert referenced_archive_refs(busy_home) == {f"cache/pruned/{i}.json" for i in range(20_001)}

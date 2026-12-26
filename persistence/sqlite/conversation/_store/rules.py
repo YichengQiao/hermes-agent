@@ -160,7 +160,7 @@ MAX_TODO_RESULT_CHARS = 512_000
 # instr(), not LIKE: structured content is stored behind a NUL sentinel and LIKE stops at NUL. The markers
 # are session_rules.media.ARCHIVE_POINTER_MARKERS (spill archives and prune originals).
 SPILLOVER_SQL_FILTER = ("(instr(content, 'spillover') > 0 OR instr(api_content, 'spillover') > 0"
-                        " OR instr(content, 'cache/pruned/') > 0 OR instr(api_content, 'cache/pruned/') > 0)")
+                        " OR instr(content, 'pruned') > 0 OR instr(api_content, 'pruned') > 0)")
 
 
 RESTORED_FROM_STORE = "_restored_from_store"

@@ -154,8 +154,9 @@ def test_archive_list_translates_the_folder_once_and_follows_home_and_backend_ch
         monkeypatch.setenv("TERMINAL_ENV", backend)
         calls.clear()
         text = results.archive_list_for_summary(set(names), [])
-        root = root or str(tmp_path / folder)  # nothing says where such a backend reads: the host path stands
+        root = root or (tmp_path / folder).as_posix()  # nothing says where such a backend reads: the host path stands
         assert text.strip().split("\n") == [results.ARCHIVE_LIST_HEADING, *(f"- {root}/{name}" for name in names)]
+        assert results.pruned_archive_refs([{"content": text}]) == set(names)
         assert len(calls) == 1  # not once per archive
 
 

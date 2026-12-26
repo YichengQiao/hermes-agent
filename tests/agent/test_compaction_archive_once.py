@@ -207,3 +207,5 @@ def test_stripping_removes_only_generated_list_blocks_not_a_quoted_heading():
     block = f"\n\n{ARCHIVE_LIST_HEADING}\n- ~/.hermes/cache/pruned/a.txt\n- ~/.hermes/cache/pruned/b.json"
     quoted = f'## User said\n"why does {ARCHIVE_LIST_HEADING} keep growing?"\n## Recovery\nread_file the paths'
     assert strip_archive_list(quoted + block + block) == quoted
+    legacy = f"\n\n{ARCHIVE_LIST_HEADING}\n" + r"- C:\Hermes Data\cache\pruned\old.txt"
+    assert strip_archive_list(quoted + legacy + block) == quoted

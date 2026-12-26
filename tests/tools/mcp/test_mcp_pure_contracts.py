@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from tools.mcp.models import (
 from tools.mcp.policy import RetrySafety, _StdioChildExited, classify_retry_safety
 from tools.mcp.handlers import _render_call_tool_result
 from tools.mcp.schema import (
+    _MCP_HARD_RESULT_CAP_CHARS,
     _convert_mcp_schema,
     _normalize_mcp_input_schema,
     _scan_mcp_description,
@@ -104,6 +106,71 @@ def test_content_blocks_rendering_and_truncation_golden() -> None:
     assert "embedded body" in rendered
     assert "https://example.com/doc" in rendered
     assert "truncated" in _truncate_mcp_text_result("a" * 500, max_chars=80).lower()
+
+
+def test_model_collapses_one_complete_text_block_without_changing_plugin_view() -> None:
+    body = "A line of Markdown.\n" * 500
+    blocks = ["Page \u2603", body, "[revision r1]"]
+    result = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=t) for t in blocks],
+        structuredContent={"page": "Example", "revision": "r1", "text": body},
+        meta={"vendor/id": 7, "mcp.io/private": True},
+    )
+    rendered = _render_call_tool_result(result, "srv", for_model=True)
+    assert rendered.count(json.dumps(body)[1:-1]) == 1
+    assert json.loads(rendered) == {
+        "result": "\n".join(blocks),
+        "structuredContent": {"page": "Example", "revision": "r1"},
+        "_meta": {"vendor/id": 7, "hermes/structuredContent.text": "result[7:10007]"},
+    }
+    assert result.structuredContent["text"] == body
+    assert result.meta == {"vendor/id": 7, "mcp.io/private": True}
+    assert json.loads(_render_call_tool_result(result, "srv")) == {
+        "result": "\n".join(blocks), "structuredContent": result.structuredContent, "_meta": {"vendor/id": 7},
+    }
+
+
+@pytest.mark.parametrize(("blocks", "text"), [
+    (["summary"], "full page"),
+    (["page "], "page"),
+    (["page", "page"], "page"),
+    (["page", "page two"], "page"),
+    (["page", "two"], "page\ntwo"),
+    (["page\U000e0041"], "page\U000e0041"),
+    ([" ", "revision"], " "),
+    (["page"], {"text": "page"}),
+])
+def test_model_keeps_unmatched_or_ambiguous_text(blocks, text) -> None:
+    result = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=t) for t in blocks],
+        structuredContent={"text": text},
+    )
+    assert json.loads(_render_call_tool_result(result, "srv", for_model=True))["structuredContent"] == {"text": text}
+
+
+def test_model_keeps_text_from_non_text_blocks() -> None:
+    result = SimpleNamespace(content=[SimpleNamespace(type="other", text="page")], structuredContent={"text": "page"})
+    assert json.loads(_render_call_tool_result(result, "srv", for_model=True))["structuredContent"] == {"text": "page"}
+
+
+def test_model_keeps_server_metadata_on_text_reference_collision() -> None:
+    result = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="page")],
+        structuredContent={"text": "page"},
+        meta={"hermes/structuredContent.text": "server value"},
+    )
+    assert _render_call_tool_result(result, "srv", for_model=True) == _render_call_tool_result(result, "srv")
+
+
+def test_model_keeps_text_when_block_was_truncated_even_if_a_substring_survives() -> None:
+    pad = "x" * _MCP_HARD_RESULT_CAP_CHARS
+    result = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text=t) for t in ("page " + pad, "page", pad)],
+        structuredContent={"text": "page"},
+    )
+    payload = json.loads(_render_call_tool_result(result, "srv", for_model=True))
+    assert payload["result"].count("page") == 1
+    assert payload["structuredContent"] == {"text": "page"}
 
 
 def test_tool_name_sanitization_and_64_char_openai_limit() -> None:

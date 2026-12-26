@@ -613,13 +613,14 @@ def _error_result_text(result) -> str:
     return "".join(strip_unicode_tags(str(t)) for t in texts if t)
 
 
-def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str]]:
+def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str], bool]:
     """Text passes through; image/audio blocks are cached (MEDIA: tags); resource blocks are
     materialized rather than silently dropped; unsupported blocks become an inline drop notice
-    (kimi-code#3227). Returns ``(text, usable_parts, image_paths)``: ``usable_parts`` counts REAL
+    (kimi-code#3227). Returns ``(text, usable_parts, image_paths, uncut)``: ``usable_parts`` counts REAL
     rendered blocks (whitespace-only text and drop notices excluded) for the structuredContent
     arbitration; ``image_paths`` are the files THIS call's image blocks were cached to — never
-    parsed back out of the text, where a server-written ``MEDIA:`` line could name any local file."""
+    parsed back out of the text, where a server-written ``MEDIA:`` line could name any local file.
+    A cut may remove a whole block even when the same substring survives elsewhere."""
     parts: list[str] = []
     usable_parts = 0
     image_paths: list[str] = []
@@ -643,7 +644,9 @@ def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str
         else:
             logger.warning("MCP %s: dropping unsupported content block type %r", server_name, block_type)
             parts.append(_render_mcp_dropped_block_notice(block, block_type))
-    return _truncate_mcp_text_result("\n".join(parts)), usable_parts, image_paths
+    joined = "\n".join(parts)
+    text = _truncate_mcp_text_result(joined)
+    return text, usable_parts, image_paths, text == joined
 
 
 def _capped_structured_content(result):
@@ -691,6 +694,26 @@ def _collapse_sdk_wrapped_copy(result, text_result: str, structured, usable_part
     return text_result, structured
 
 
+def _collapse_text_copy(result, text_result: str, structured, meta):
+    """Point the model to a verbatim page in the rendered blocks (#176788).
+
+    Require both a whole source block and a unique span in the final text. Keep the
+    reference in _meta so the envelope stays pageable and no server field is overwritten.
+    """
+    key = "hermes/structuredContent.text"
+    text = structured.get("text") if isinstance(structured, dict) else None
+    if not isinstance(text, str) or not text.strip() or key in (meta or {}):
+        return structured, meta
+    texts = (getattr(b, "text", None) for b in result.content if getattr(b, "type", None) == "text")
+    if sum(t == text for t in texts) != 1:
+        return structured, meta
+    start = text_result.find(text)
+    if start < 0 or text_result.find(text, start + 1) != -1:
+        return structured, meta
+    siblings = {k: v for k, v in structured.items() if k != "text"}
+    return siblings, {**(meta or {}), key: f"result[{start}:{start + len(text)}]"}
+
+
 def _text_is_value(text: str, value) -> bool:
     """True when one text block is *value*: verbatim for a string, else its JSON. A string is also
     tried as JSON because the SDK serializes non-``str`` returns such as ``bytes`` into ``content``
@@ -725,10 +748,11 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
     data lived only in ``structuredContent``, while the residual duplicate for a faithful
     reorganisation costs only tokens, so data-preservation wins. No richness or size heuristic is
     used. ``structuredContent`` fills ``result`` when the blocks rendered effectively empty
-    (structuredContent-only servers); ``_meta`` minus reserved keys is always surfaced."""
+    (structuredContent-only servers); ``_meta`` minus reserved keys is always surfaced.
+    Only the model view collapses SDK wrappers and verbatim top-level text copies."""
     if mcp_field(result, "is_error", "isError", False):
         return tool_error(_sanitize_error(_truncate_mcp_text_result(_error_result_text(result) or "MCP tool returned an error")))
-    text_result, usable_parts, cached_images = _render_content_blocks(result, server_name)
+    text_result, usable_parts, cached_images, uncut = _render_content_blocks(result, server_name)
     if image_paths is not None:
         image_paths.extend(cached_images)
     structured = _capped_structured_content(result)
@@ -738,6 +762,8 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
             structured = None
         elif for_model:
             text_result, structured = _collapse_sdk_wrapped_copy(result, text_result, structured, usable_parts)
+            if uncut:
+                structured, meta = _collapse_text_copy(result, text_result, structured, meta)
     if structured is None and meta is None:
         return json.dumps({"result": text_result}, ensure_ascii=False)
     payload: dict[str, Any] = {"result": text_result} if text_result else {}

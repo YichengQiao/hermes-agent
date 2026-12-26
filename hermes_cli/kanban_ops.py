@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 from hermes_cli import kanban_db as kb
@@ -64,6 +65,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         res = kbd.dispatch_once(
             conn,
             dry_run=args.dry_run,
+            spawn_fn=partial(kbd._default_spawn, one_shot=True),
             failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
             **caps,
         )

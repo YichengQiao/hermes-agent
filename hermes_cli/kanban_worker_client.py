@@ -160,25 +160,35 @@ def _register_worker(params, board_db) -> bool:
         )
 
 
+def _settle_one_shot_limit(params, board_db):
+    """A manual dispatch may never tick again. Only the exact submitter can release this run."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as kbd
+    from hermes_cli.kanban_owner_recovery import managed_run_exit_code
+
+    tid, lock, pid = params["task_id"], params["claim_lock"], os.getpid()
+    fingerprint = kbd._process_fingerprint(pid)
+    if not fingerprint or not lock.startswith(kb._host_prefix()):
+        return
+    with kbc.connect_closing(Path(board_db).resolve(strict=True)) as conn, kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT id, assignee, current_run_id, worker_pid, claim_lock FROM tasks "
+            "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock=? "
+            "AND worker_pid=? AND worker_started_at=?",
+            (tid, params["run_id"], lock, pid, fingerprint),
+        ).fetchone()
+        if row is None:
+            return
+        code = managed_run_exit_code(conn, tid, pid, lock)
+        if code != kb.KANBAN_RATE_LIMIT_EXIT_CODE:
+            return
+        dead = kbd._classify_dead_worker(pid, lock, code, task_id=tid, board=params["board"], conn=conn)
+        kbd._book_worker_exit(conn, row, dead)
+
+
 def main():
-    # The dead-worker sweep books this process's exit from the trailer in its log (it never
-    # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
     rc = 1
     write_trailer = True
-    try:
-        submitted = _submit()
-        if submitted is None:
-            write_trailer = False
-            return 0
-        rc = submitted
-    finally:
-        if write_trailer:
-            print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
-    return rc
-
-
-def _submit() -> Optional[int]:
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
@@ -186,7 +196,8 @@ def _submit() -> Optional[int]:
         if not _register_worker(params, board_db):
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
-            return None
+            write_trailer = False
+            return 0
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.
@@ -194,10 +205,26 @@ def _submit() -> Optional[int]:
                 os.environ.pop(key)
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
-        return asyncio.run(run(params, board_db))
+        rc = asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
+    finally:
+        if write_trailer:
+            print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
+
+    # A terminal receipt is the only way run() returns the managed exit code.
+    # Leave long-lived dispatchers in charge of their own sweep and exit hooks.
+    if sys.argv[1:] == ["--one-shot"]:
+        from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+        if rc == KANBAN_RATE_LIMIT_EXIT_CODE:
+            try:
+                # Finish the log before a retry can take it over.
+                sys.stdout.flush()
+                _settle_one_shot_limit(params, board_db)
+            except Exception as exc:  # health: allow BLE001 -- recovery must not replace the managed exit code
+                print(f'Kanban quota recovery deferred to dispatcher: {exc}', file=sys.stderr)
+    return rc
 
 
 if __name__ == '__main__':

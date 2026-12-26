@@ -1127,17 +1127,45 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+def _book_worker_exit(conn: sqlite3.Connection, row: sqlite3.Row, dead: _DeadWorker) -> Optional[dict]:
+    """Release one attempt and record its verdict under the caller's board write lock."""
+    from hermes_cli.kanban_owner_recovery import apply_attempt_note
+
+    tid, pid = row["id"], int(row["worker_pid"])
+    apply_attempt_note(conn, tid, pid, dead)
+    retry = _kb._retry_status_for_run(conn, tid)
+    dead.event_payload["retry_status"] = retry
+    cur = conn.execute(
+        "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
+        "worker_pid = NULL, worker_started_at = NULL WHERE id = ? AND status = 'running' "
+        "AND current_run_id IS ? AND worker_pid = ? AND claim_lock IS ?",
+        (retry, tid, row["current_run_id"], pid, row["claim_lock"]),
+    )
+    if cur.rowcount != 1:
+        return None
+    run_id = _kb._end_run(conn, tid, outcome=dead.run_outcome, status=dead.run_outcome,
+                          error=dead.error_text, metadata=dict(dead.event_payload))
+    _kb._append_event(conn, tid, dead.event_kind, dead.event_payload, run_id=run_id)
+    if dead.rate_limited or dead.protocol_violation:
+        # Show the reason without spending a retry. The crash sweep accounts for violations separately.
+        conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?", (dead.error_text[:500], tid))
+    return {
+        "task_id": tid, "assignee": row["assignee"], "run_id": run_id, "worker_pid": pid,
+        "exit_kind": dead.kind, "exit_code": dead.code, "outcome": dead.run_outcome, "retry_status": retry,
+    }
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, current_run_id "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import managed_run_exit_code, owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1158,45 +1186,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
-            apply_attempt_note(conn, row["id"], pid, dead)
-            retry_status = _kb._retry_status_for_run(conn, row["id"])
-            dead.event_payload["retry_status"] = retry_status
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
-            )
-            if cur.rowcount != 1:
+            hook = _book_worker_exit(conn, row, dead)
+            if hook is None:
                 continue
-            run_id = _kb._end_run(
-                conn, row["id"],
-                outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
-                metadata=dict(dead.event_payload),
-            )
-            _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
-            sweep.exited_hook_payloads.append({
-                "task_id": row["id"],
-                "assignee": row["assignee"],
-                "run_id": run_id,
-                "worker_pid": pid,
-                "exit_kind": dead.kind,
-                "exit_code": dead.code,
-                "outcome": dead.run_outcome,
-                "retry_status": retry_status,
-            })
-            if dead.rate_limited or dead.protocol_violation:
-                # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
-                # for the board UI and the retry worker (``check_respawn_guard``
-                # judges a rate-limited run by its outcome, not this text); a
-                # below-budget protocol violation never reaches
-                # ``_record_task_failure``, which stamps this column otherwise.
-                conn.execute(
-                    "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
-                    (dead.error_text[:500], row["id"]),
-                )
+            sweep.exited_hook_payloads.append(hook)
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
             else:
@@ -2498,7 +2491,7 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
-def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
+def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None, one_shot: bool = False) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
     Returns the child's PID so the dispatcher can detect crashes before the
@@ -2610,6 +2603,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     env.pop("HERMES_TUI", None)
 
     cmd = _worker_argv(task, profile_arg, env.get("HERMES_HOME"))
+    if one_shot:
+        cmd.append("--one-shot")
     # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.

@@ -8,7 +8,10 @@ leaving a live worker with ``worker_pid IS NULL`` whenever the dispatcher died b
 
 from __future__ import annotations
 
+import json
 import os
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -159,3 +162,66 @@ def test_worker_client_skips_registration_event_when_dispatcher_already_recorded
     assert called == [tid]
     assert f"{KANBAN_WORKER_EXIT_TRAILER}0" in err
     assert not [e for e in kb.list_events(conn, tid) if e.kind == "worker_registered"]
+
+
+@pytest.mark.parametrize("lane", ["ready", "review"])
+def test_one_shot_quota_exit_releases_its_lane_without_another_tick(board, monkeypatch, capsys, lane):
+    """A one-shot dispatcher has already gone away when its worker exits 75 (#173338)."""
+    conn, db_path = board
+    tid = kb.create_task(conn, title="check", assignee="default")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=?, consecutive_failures=1 WHERE id=?", (lane, tid))
+    claim = (kb.claim_review_task if lane == "review" else kb.claim_task)(conn, tid)
+    _set_worker_env(monkeypatch, db_path, claim)
+    monkeypatch.setattr(sys, "argv", ["kanban_worker_client", "--one-shot"])
+    reset = int(time.time()) + 7200
+
+    async def owner(params, path):
+        identity = {"pid": os.getpid() + 1, "claim_lock": claim.claim_lock}
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "worker_bound", identity, run_id=claim.current_run_id)
+            kb._append_event(conn, tid, "worker_result", {
+                **identity, "exit_code": 75, "failure_reason": "rate_limit", "failure_resets_at": reset,
+            }, run_id=claim.current_run_id)
+        return kanban_worker_client._exit_code({"status": "terminal"}, params, path)
+
+    monkeypatch.setattr(kanban_worker_client, "run", owner)
+    assert kanban_worker_client.main() == 75
+    assert f"{KANBAN_WORKER_EXIT_TRAILER}75" in capsys.readouterr().err
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.claim_lock, task.worker_pid, task.current_run_id) == (lane, None, None, None)
+    assert task.consecutive_failures == 1
+    run = conn.execute("SELECT * FROM task_runs WHERE id=?", (claim.current_run_id,)).fetchone()
+    assert run["outcome"] == "rate_limited"
+    assert json.loads(run["metadata"])["quota_resets_at"] == reset
+    assert kbd.check_respawn_guard(conn, tid, lane=lane) == "rate_limit_cooldown"
+    kbd.dispatch_once(conn, max_spawn=0)
+    assert [e.kind for e in kb.list_events(conn, tid)].count("rate_limited") == 1
+
+
+@pytest.mark.parametrize("case", ["replacement", "wrong_worker", "wrong_fingerprint", "regular_dispatch"])
+def test_late_quota_exit_leaves_other_claims_and_regular_dispatch_to_the_sweep(board, monkeypatch, case):
+    conn, db_path = board
+    tid = kb.create_task(conn, title="retry", assignee="default")
+    claim = kb.claim_task(conn, tid)
+    _set_worker_env(monkeypatch, db_path, claim)
+    argv = ["kanban_worker_client"] + ([] if case == "regular_dispatch" else ["--one-shot"])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    async def owner(params, path):
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "worker_result", {
+                "pid": os.getpid() + int(case == "wrong_worker"), "claim_lock": claim.claim_lock, "exit_code": 75,
+            }, run_id=claim.current_run_id)
+            if case == "wrong_fingerprint":
+                conn.execute("UPDATE tasks SET worker_started_at='other' WHERE id=?", (tid,))
+        if case == "replacement":
+            assert kb.block_task(conn, tid, reason="stop")
+            assert kb.unblock_task(conn, tid)
+            assert kb.claim_task(conn, tid).current_run_id != claim.current_run_id
+        return kanban_worker_client._exit_code({"status": "terminal"}, params, path)
+
+    monkeypatch.setattr(kanban_worker_client, "run", owner)
+    assert kanban_worker_client.main() == 75
+    assert kb.get_task(conn, tid).status == "running"
+    assert "rate_limited" not in [e.kind for e in kb.list_events(conn, tid)]

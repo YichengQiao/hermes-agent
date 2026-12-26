@@ -142,7 +142,7 @@ describe('MermaidRenderer', () => {
     computed.mockRestore()
 
     // One read per distinct token for all three diagrams together.
-    expect(probeReads).toBe(7)
+    expect(probeReads).toBe(8)
   })
 
   it('keeps a label with <br/> and &nbsp; loadable as an image (#133089)', async () => {
@@ -160,15 +160,19 @@ describe('MermaidRenderer', () => {
   it('writes resolved app colors onto the SVG root, leaves unresolved ones to Pele, and draws no links', async () => {
     window.document.documentElement.style.setProperty('--dt-font-sans', 'Test Sans')
 
-    // jsdom resolves no var(); stand in for the browser: only --dt-foreground
-    // has a value, every other token falls through to the probe's sentinel.
+    // jsdom does not resolve var(). Give node outlines and connectors distinct colors.
+    const colors = {
+      '--dt-border': 'rgb(40, 50, 60)',
+      '--dt-foreground': 'rgb(10, 20, 30)',
+      '--dt-muted-foreground': 'rgb(70, 80, 90)'
+    }
     const realStyle = window.getComputedStyle
 
     const computed = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
       if (el instanceof HTMLSpanElement) {
-        const color = el.style.color.startsWith('var(--dt-foreground,') ? 'rgb(10, 20, 30)' : 'rgb(1, 2, 3)'
+        const match = Object.entries(colors).find(([token]) => el.style.color.startsWith(`var(${token},`))
 
-        return { color } as CSSStyleDeclaration
+        return { color: match?.[1] ?? 'rgb(1, 2, 3)' } as CSSStyleDeclaration
       }
 
       return realStyle(el, pseudo)
@@ -187,7 +191,10 @@ describe('MermaidRenderer', () => {
     const style = parseXml(svg).documentElement.getAttribute('style') ?? ''
 
     expect(style.startsWith('--pele-fg:rgb(10, 20, 30);')).toBe(true)
-    expect(style.match(/--pele-[a-z-]+:/g)).toEqual(['--pele-fg:'])
+    expect(style).toContain('--pele-border:rgb(40, 50, 60);')
+    expect(style).toContain('--pele-line:rgb(70, 80, 90);')
+    expect(style).toContain('--pele-muted:rgb(70, 80, 90);')
+    expect(style.match(/--pele-[a-z-]+:/g)).toHaveLength(4)
     expect(renderAsync.mock.calls[0]?.[1]).toMatchObject({ fontFamily: 'Test Sans', images: false, links: false })
     expect(parseXml(svg).querySelector('a')).toBeNull()
     expect(svg).not.toContain('javascript:')

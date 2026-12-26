@@ -28,10 +28,11 @@ const PALETTE: ReadonlyArray<readonly [pele: string, token: string]> = [
   ['--pele-bg', '--dt-background'],
   ['--pele-fg', '--dt-foreground'],
   ['--pele-muted', '--dt-muted-foreground'],
+  // Connectors and arrowheads need more contrast than a node's outline.
   ['--pele-line', '--dt-muted-foreground'],
   ['--pele-surface', '--dt-muted'],
   ['--pele-surface-alt', '--dt-card'],
-  ['--pele-border', '--dt-muted-foreground'],
+  ['--pele-border', '--dt-border'],
   ['--pele-accent', '--dt-primary'],
   ['--pele-critical', '--dt-destructive']
 ]

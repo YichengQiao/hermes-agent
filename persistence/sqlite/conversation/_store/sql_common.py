@@ -10,10 +10,7 @@ from persistence.sqlite._schema_ddl import (
 from persistence.sqlite.conversation._store.rules import (
     AUTO_LOAD_SCAFFOLD_SQL_LIKE, EPOCH_MAX, EPOCH_MIN, SKILL_SCAFFOLD_SQL_LIKE,
 )
-from session_rules.turns import (
-    LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER,
-    _SUMMARY_END_MARKER,
-)
+from session_rules.turns import LEGACY_SUMMARY_PREFIX, SKILL_EXCERPT_JOINT, SUMMARY_PREFIX
 
 
 # Session preview = head of the first user message (shown when a session has no title).  A /skill invocation
@@ -49,78 +46,27 @@ def _sql_ltrim_whitespace(expression: str) -> str:
     return f"LTRIM({expression}, {_SQL_WHITESPACE})"
 
 
-def _sql_trim_whitespace(expression: str) -> str:
-    return f"TRIM({expression}, {_SQL_WHITESPACE})"
+# Keep ordinary rows entirely in SQLite. A handoff can quote another transcript,
+# so use the same boundary reader as replay instead of cutting at the first marker.
+_PREVIEW_HANDOFF_SQL = (
+    f"CASE WHEN INSTR(m.content, {_sql_literal(SUMMARY_PREFIX.split('Do NOT answer', 1)[0])})"
+    f" OR INSTR(m.content, {_sql_literal(LEGACY_SUMMARY_PREFIX)})"
+    " THEN hermes_handoff_preview(m.content) END")
 
 
-def _sql_starts_with(expression: str, prefixes: tuple[str, ...]) -> str:
-    trimmed = _sql_ltrim_whitespace(expression)
-    return "(" + " OR ".join(f"SUBSTR({trimmed}, 1, {len(p)}) = {_sql_literal(p)}" for p in prefixes) + ")"
-
-
-def _sql_marker_line(marker: str) -> str:
-    """*marker* at a line start: markers are emitted on their own lines, so a mid-line quote stays data (#165277)."""
-    return f"CHAR(10) || {_sql_literal(marker)}"
-
-
-def _sql_after_marker(marker: str) -> str:
-    """``m.content`` after the first line-start occurrence of *marker*."""
-    return f"SUBSTR(m.content, INSTR(m.content, {_sql_marker_line(marker)}) + {len(marker) + 1})"
-
-
-# Match the whole introduction shared by current and legacy prefixes, so a message that merely starts with the
-# bracketed label is not a compaction carrier.
-_PREVIEW_LONG_FORM_PREFIX = SUMMARY_PREFIX.split("Do NOT answer", 1)[0]
-
-
-_PREVIEW_SUMMARY_PREFIXES = (_PREVIEW_LONG_FORM_PREFIX, LEGACY_SUMMARY_PREFIX)
-
-
-_PREVIEW_STANDALONE_SUMMARY_SQL = _sql_starts_with("m.content", _PREVIEW_SUMMARY_PREFIXES)
-
-
-_PREVIEW_MERGED_AFTER_SQL = _sql_after_marker(_MERGED_SUMMARY_DELIMITER)
-
-
-_PREVIEW_MERGED_SUMMARY_SQL = (f"(INSTR(m.content, {_sql_marker_line(_MERGED_SUMMARY_DELIMITER)}) > 0"
-    f" AND {_sql_starts_with(_PREVIEW_MERGED_AFTER_SQL, _PREVIEW_SUMMARY_PREFIXES)})")
-
-
-_PREVIEW_MERGED_PRIOR_SQL = _sql_trim_whitespace(
-    f"SUBSTR(m.content, 1, INSTR(m.content, {_sql_marker_line(_MERGED_SUMMARY_DELIMITER)}) - 1)")
-
-
-_PREVIEW_MERGED_PRIOR_LTRIMMED_SQL = _sql_ltrim_whitespace(_PREVIEW_MERGED_PRIOR_SQL)
-
-
-_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL = (f"CASE WHEN SUBSTR({_PREVIEW_MERGED_PRIOR_LTRIMMED_SQL}, 1,"
-    f" {len(_MERGED_PRIOR_CONTEXT_HEADER)}) = {_sql_literal(_MERGED_PRIOR_CONTEXT_HEADER)}"
-    f" THEN {_sql_ltrim_whitespace(f'SUBSTR({_PREVIEW_MERGED_PRIOR_LTRIMMED_SQL}, {len(_MERGED_PRIOR_CONTEXT_HEADER) + 1})')}"
-    f" ELSE {_PREVIEW_MERGED_PRIOR_SQL} END")
-
-
-_PREVIEW_FORCE_USER_REMAINDER_SQL = _sql_after_marker(_SUMMARY_END_MARKER)
-
-
-# Pure compaction rows are ineligible; force-user-leading and merged carriers only when authentic content survives.
-# A display_kind="hidden" row is model-facing scaffolding the gateway never paints; the preview must not paint it either.
+# NULL denotes an ordinary message. Only a handoff with no visible text is skipped.
 _PREVIEW_ELIGIBLE_SQL = (f"(COALESCE(m.display_kind, '') <> 'hidden'"
-    f" AND ((NOT {_PREVIEW_STANDALONE_SUMMARY_SQL} AND NOT {_PREVIEW_MERGED_SUMMARY_SQL})"
-    f" OR ({_PREVIEW_STANDALONE_SUMMARY_SQL} AND INSTR(m.content, {_sql_marker_line(_SUMMARY_END_MARKER)}) > 0"
-    f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_FORCE_USER_REMAINDER_SQL)}) > 0)"
-    f" OR ({_PREVIEW_MERGED_SUMMARY_SQL}"
-    f" AND LENGTH({_sql_trim_whitespace(_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL)}) > 0)))")
+    f" AND COALESCE(({_PREVIEW_HANDOFF_SQL}) <> '', 1))")
 
 
-# ``_preview_raw`` SELECT for every listing query (scaffolded rows: head + tail around SKILL_EXCERPT_JOINT).
+# Scaffolded rows still need both the head and the tail around SKILL_EXCERPT_JOINT.
 _PREVIEW_RAW_SELECT = (
-    f"CASE WHEN {_PREVIEW_STANDALONE_SUMMARY_SQL} THEN {_PREVIEW_FORCE_USER_REMAINDER_SQL}"
-    f" WHEN {_PREVIEW_MERGED_SUMMARY_SQL} THEN {_PREVIEW_MERGED_PRIOR_UNWRAPPED_SQL}"
+    f"COALESCE({_PREVIEW_HANDOFF_SQL}, CASE"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} AND LENGTH(m.content) > {_PREVIEW_SCAFFOLD_WINDOW * 2}"
     f" THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW}) || '{SKILL_EXCERPT_JOINT}'"
     f" || SUBSTR({_PREVIEW_CONTENT_SQL}, -{_PREVIEW_SCAFFOLD_WINDOW})"
     f" WHEN {_PREVIEW_SCAFFOLDED_SQL} THEN SUBSTR({_PREVIEW_CONTENT_SQL}, 1, {_PREVIEW_SCAFFOLD_WINDOW * 2})"
-    f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END")
+    f" ELSE SUBSTR({_sql_ltrim_whitespace(_PREVIEW_CONTENT_SQL)}, 1, {_PREVIEW_HEAD_CHARS}) END)")
 
 
 def _sql_preview_raw(session_id_expr: str = "s.id") -> str:

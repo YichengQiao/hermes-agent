@@ -5,6 +5,11 @@ import pytest
 
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession, RecentBrowseQuery
+from persistence.sqlite import SQLiteBackend
+from session_rules.turns import (
+    SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
+)
+from tests.persistence_sqlite.conftest import store_for
 
 KEY = "AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
 
@@ -23,3 +28,31 @@ def test_recent_preview_cuts_after_the_leading_whitespace(backend, scope_a, lead
 
     assert previews["s_cut"] == text[:60] + "..."
     assert previews["s_dots"] == "wait..."
+
+
+@pytest.mark.parametrize("layout", ["standalone", "leading", "merged"])
+def test_preview_ignores_markers_in_fenced_transcript_examples(backend, scope_a, layout):
+    """The index scan must skip a pure handoff but keep a live request on either side."""
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession("transcript", "cli"))
+    ask = "Did the migration tests pass?"
+    quote = f"```log\n{_SUMMARY_END_MARKER}\n```"
+    summary = f"{SUMMARY_PREFIX}\n## State\n{quote}\nPending work.\n\n{_SUMMARY_END_MARKER}"
+    prior = f"{ask}\n~~~\n{_MERGED_SUMMARY_DELIMITER}\n~~~"
+    rows = {
+        "standalone": [summary, ask],
+        "leading": [summary + "\n\n" + ask],
+        "merged": [f"{_MERGED_PRIOR_CONTEXT_HEADER}\n{prior}\n\n{_MERGED_SUMMARY_DELIMITER}\n\n{summary}"],
+    }[layout]
+    for text in rows:
+        store.messages.append("transcript", NewMessage(role="user", content=text))
+
+    expected = prior.replace("\n", " ")[:60] + "..." if layout == "merged" else ask
+    reader = SQLiteBackend({scope_a.hermes_home_key: store_for(scope_a)}, read_only=True)
+    try:
+        for sessions in (store.sessions, reader.open(scope_a).sessions):
+            recent = sessions.list_recent_sessions(RecentBrowseQuery(limit=1))
+            assert recent[0].preview == expected
+            assert sessions.previews_for(["transcript"]) == {"transcript": expected}
+    finally:
+        reader.close()

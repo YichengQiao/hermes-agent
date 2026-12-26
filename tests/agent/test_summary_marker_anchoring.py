@@ -6,6 +6,7 @@ reader must keep it, and the real boundaries must still cut.
 """
 
 import sqlite3
+from contextlib import closing
 from typing import Any
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from agent.context_compressor import (
     ContextCompressor,
 )
 from agent.micro_compaction import MicroCompactionMixin
+from persistence.sqlite._state.common import register_preview_function
 from persistence.sqlite.conversation._store import sql_common
 from session_rules import turns
 
@@ -33,10 +35,12 @@ def _make_compressor() -> ContextCompressor:
 
 def _preview(content: str) -> tuple[bool, str]:
     """(eligible, raw preview) of a first-user row, read through the session-list SQL."""
-    eligible, preview = sqlite3.connect(":memory:").execute(
-        f"SELECT {sql_common._PREVIEW_ELIGIBLE_SQL}, {sql_common._PREVIEW_RAW_SELECT}"
-        " FROM (SELECT ? AS content, NULL AS display_kind) m", (content,),
-    ).fetchone()
+    with closing(sqlite3.connect(":memory:")) as conn:
+        register_preview_function(conn)
+        eligible, preview = conn.execute(
+            f"SELECT {sql_common._PREVIEW_ELIGIBLE_SQL}, {sql_common._PREVIEW_RAW_SELECT}"
+            " FROM (SELECT ? AS content, NULL AS display_kind) m", (content,),
+        ).fetchone()
     return bool(eligible), preview.strip() if eligible else ""
 
 

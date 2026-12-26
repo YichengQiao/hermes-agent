@@ -6,13 +6,14 @@ import errno
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from process_identity import persistent_record_pidns_checkable, pid_namespace_id
-from session_rules.turns import SKILL_EXCERPT_JOINT, describe_skill_invocation
+from session_rules.turns import SKILL_EXCERPT_JOINT, _strip_context_summary_handoff_message, describe_skill_invocation
 
 
 # Persisted title provenance: automatic display labels are not user-selected identities.
@@ -28,6 +29,21 @@ def escape_like(text: str) -> str:
     """Escape LIKE wildcards (``%``, ``_``) so derived text matches literally; pair with ``ESCAPE '\\'``.
     ``_`` is common in branch names/titles/paths and a substring match must not silently widen."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _handoff_preview(content: str) -> str | None:
+    """NULL keeps the ordinary excerpt path, empty skips a summary-only user row."""
+    if not isinstance(content, str):
+        return None
+    shown = _strip_context_summary_handoff_message({"role": "user", "content": content})
+    if shown is None:
+        return ""
+    live = shown["content"]
+    return None if live == content else live.strip()
+
+
+def register_preview_function(conn: sqlite3.Connection) -> None:
+    conn.create_function("hermes_handoff_preview", 1, _handoff_preview, deterministic=True)
 
 
 def _shape_preview(raw: Any) -> str:

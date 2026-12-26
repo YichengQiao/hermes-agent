@@ -225,3 +225,31 @@ def test_late_quota_exit_leaves_other_claims_and_regular_dispatch_to_the_sweep(b
     assert kanban_worker_client.main() == 75
     assert kb.get_task(conn, tid).status == "running"
     assert "rate_limited" not in [e.kind for e in kb.list_events(conn, tid)]
+
+
+@pytest.mark.parametrize("case", ["redirector", "recycled", "other_pid", "posix_parent"])
+def test_one_shot_quota_exit_checks_windows_venv_launcher(board, monkeypatch, case):
+    """Windows venv Popen records the redirector. Its child receives the terminal receipt."""
+    conn, db_path = board
+    tid = kb.create_task(conn, title="redirected worker", assignee="default")
+    claim = kb.claim_task(conn, tid)
+    _set_worker_env(monkeypatch, db_path, claim)
+    monkeypatch.setattr(sys, "argv", ["kanban_worker_client", "--one-shot"])
+    launcher = os.getpid() + 100
+    monkeypatch.setattr(kb, "_IS_WINDOWS", case != "posix_parent")
+    monkeypatch.setattr(os, "getppid", lambda: launcher + int(case == "other_pid"))
+    monkeypatch.setattr(kbd, "_process_fingerprint", lambda pid: f"boot|{pid}")
+    kbd._set_worker_pid(conn, tid, launcher, run_id=claim.current_run_id, claim_lock=claim.claim_lock)
+    if case == "recycled":
+        monkeypatch.setattr(kbd, "_process_fingerprint", lambda pid: f"new|{pid}")
+
+    async def owner(params, path):
+        identity = {"pid": launcher + 2, "claim_lock": claim.claim_lock}
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "worker_bound", identity, run_id=claim.current_run_id)
+            kb._append_event(conn, tid, "worker_result", {**identity, "exit_code": 75}, run_id=claim.current_run_id)
+        return kanban_worker_client._exit_code({"status": "terminal"}, params, path)
+
+    monkeypatch.setattr(kanban_worker_client, "run", owner)
+    assert kanban_worker_client.main() == 75
+    assert kb.get_task(conn, tid).status == ("ready" if case == "redirector" else "running")

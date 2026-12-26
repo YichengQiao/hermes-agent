@@ -165,18 +165,23 @@ def _settle_one_shot_limit(params, board_db):
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_dispatch as kbd
     from hermes_cli.kanban_owner_recovery import managed_run_exit_code
 
-    tid, lock, pid = params["task_id"], params["claim_lock"], os.getpid()
-    fingerprint = kbd._process_fingerprint(pid)
-    if not fingerprint or not lock.startswith(kb._host_prefix()):
+    tid, lock = params["task_id"], params["claim_lock"]
+    if not lock.startswith(kb._host_prefix()):
         return
     with kbc.connect_closing(Path(board_db).resolve(strict=True)) as conn, kb.write_txn(conn):
         row = conn.execute(
-            "SELECT id, assignee, current_run_id, worker_pid, claim_lock FROM tasks "
-            "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock=? "
-            "AND worker_pid=? AND worker_started_at=?",
-            (tid, params["run_id"], lock, pid, fingerprint),
+            "SELECT id, assignee, current_run_id, worker_pid, worker_started_at, claim_lock FROM tasks "
+            "WHERE id=? AND status='running' AND current_run_id=? AND claim_lock=?",
+            (tid, params["run_id"], lock),
         ).fetchone()
-        if row is None:
+        if row is None or not row["worker_pid"] or not row["worker_started_at"]:
+            return
+        # Windows venv Popen can track the redirector that launched this interpreter.
+        # In either case verify the birth of the exact process the dispatcher recorded.
+        pid = row["worker_pid"]
+        if pid != os.getpid() and not (kb._IS_WINDOWS and pid == os.getppid()):
+            return
+        if kbd._process_fingerprint(pid) != row["worker_started_at"]:
             return
         code = managed_run_exit_code(conn, tid, pid, lock)
         if code != kb.KANBAN_RATE_LIMIT_EXIT_CODE:

@@ -66,6 +66,7 @@ from agent.context_default_record import last_defaulted_context_length
 from agent.redact import redact_derived_text, redact_sensitive_text
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
+from session_rules.handoff import quote_handoff_markers
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
@@ -846,6 +847,7 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]], *, opening_only: b
             break  # no room for marker + content: a marker-only quote would overshoot the budget
         text = elide(text, min(cap, remaining))
         quoted.update(text.splitlines())  # only lines that survived the cap count as quoted
+        text = quote_handoff_markers(text)
         collected.append((f"{OLD_QUOTE_LABEL}\n" if is_before_summary(msg) else "") + "> " + text.replace("\n", "\n> "))
         used += len(text)
     return format_user_quotes(_LEAN_USER_MESSAGES_HEADING, collected, opening_only)
@@ -4122,16 +4124,6 @@ Write only the summary body. Do not include any preamble or prefix."""
         from agent.conversation_compression import _is_real_user_message
 
         last_user_idx = -1
-        # Find the newest user message that carries at least one image part. We anchor on image-bearing user
-        # messages (not all user messages) so a plain text follow-up after a big-image turn still strips the
-        # old image — matching the problem kilocode#9434 set out to solve.
-        # Newest tool message carrying an image. Tool-result images (``vision_analyze``,
-        # screenshot-returning tools) accumulate on their own timeline and the user anchor never protects
-        # the stale ones: a session whose only image-bearing user message is the FIRST one leaves ``anchor
-        # <= 0`` and strips nothing at all, so twenty tool results keep multi-MB of base64 in every request
-        # body until the provider answers 413 -- and the 413 handler's recovery compaction lands right back
-        # here and frees nothing, which is the wedge in #89938. Keep the newest tool image, since that is
-        # the one the model is reasoning about, and drop every older one wherever it sits.
         for i in range(len(messages) - 1, -1, -1):
             msg = messages[i]
             # _is_real_user_message also rejects metadata-flagged scaffolding
@@ -4208,9 +4200,13 @@ Write only the summary body. Do not include any preamble or prefix."""
             return compressed
 
         # Keep any reply pointer: the restated task still needs its disambiguation.
-        if not _restated_request_text(inflight.get("content")):
+        content = inflight.get("content")
+        merged_replay = self._has_merged_inflight_replay(inflight)
+        if not merged_replay:
+            content = quote_handoff_markers(content)
+        if not _restated_request_text(content):
             return compressed
-        task_text = _request_text_as_typed(inflight.get("content"))
+        task_text = _request_text_as_typed(content)
 
         if not self.quiet_mode:
             logger.info(
@@ -4221,7 +4217,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         last_visible_role = _last_template_visible_role(compressed)
         from agent.message_metadata import MESSAGE_UID, mark_inflight_restatement, typed_ask_fields
         from session_rules.turns import message_uid_or_none, record_absorbed_message, submission_fields
-        if self._has_merged_inflight_replay(inflight):
+        if merged_replay:
             # Never copy a summary carrier (its metadata marks it synthetic): a user row with its ask stamp and send ids.
             replay = {"role": "user", "content": task_text, "display_metadata": {
                 **(typed_ask_fields(inflight) or {}), **submission_fields(inflight)} or None}
@@ -4239,7 +4235,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         else:
             # Multimodal parts: keep them, prepend the header text part.
             replay["content"] = _append_text_to_content(
-                replay.get("content"),
+                content,
                 _INFLIGHT_TASK_REPLAY_HEADER + "\n",
                 prepend=True,
             )
@@ -4703,7 +4699,10 @@ Write only the summary body. Do not include any preamble or prefix."""
         self, msg: dict[str, Any], summary: str, summary_role: str, force_user_leading: bool,
     ) -> None:
         """Fold the summary into a carried tail row (in place) when no standalone role alternates."""
-        old_content = msg.get("content", "")
+        old_content = quote_handoff_markers(msg.get("content", ""))
+        if old_content != msg.get("content", ""):
+            msg["content"] = old_content
+            drop_stale_api_content(msg)
         if force_user_leading and summary_role == "user":
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.

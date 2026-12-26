@@ -72,3 +72,66 @@ def test_repaired_assistant_still_carries_the_request_after_reload(handoff):
     reloaded = {key: merged[0][key] for key in ("role", "content", "tool_calls")}
     assert reloaded["content"].startswith("Earlier reply.\n")
     assert compressor._has_merged_inflight_replay(reloaded)
+
+
+@pytest.mark.parametrize("source", ["answered", "current", "first-kept", "notice", "reply"])
+def test_next_compaction_uses_its_own_summary(handoff, monkeypatch, source):
+    compressor, carrier = handoff
+    quote = carrier["content"]
+    question = {"role": "user", "content": "What does this mean?\n" + quote}
+    task = {"role": "user", "content": "Will it rain today?"}
+    history = [{"role": "system", "content": "Help."}, {"role": "user", "content": "past"},
+               {"role": "assistant", "content": "done"}]
+    rounds = [row for i in range(8) for row in _round(f"call-{i}")]
+    notice = {"role": "user", "display_kind": "internal_notification",
+              "content": "[Background process p heartbeat #1 — still running after 60s]\n" + quote}
+    call, result = _round("last", "ok")
+    call["content"] = "The file says: " + quote
+    compressor.protect_first_n, tail = {
+        "answered": (0, [question, {"role": "assistant", "content": "A transcript."}, task, *rounds]),
+        "current": (3, [question, *rounds]),
+        "first-kept": (0, [*rounds[:-4], question, *rounds[-4:]]),
+        "notice": (0, [task, *rounds, notice]),
+        "reply": (3, [task, *rounds, call, result]),
+    }[source]
+    history.extend(tail)
+    prompts = []
+
+    def summarize(**kwargs):
+        prompts.append(kwargs["messages"][-1]["content"])
+        return {"choices": [{"message": {"content": "## Goal\nCheck the forecast."}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(cc, "call_llm", summarize)
+    once = compressor.compress(history, force=True)
+    assert not prompts[0].startswith("PREVIOUS SUMMARY:")
+    assert question["content"] == "What does this mean?\n" + quote
+    if source == "current":
+        replay = compressor._find_inflight_user_task(once)
+        assert cc._request_text_as_typed(replay["content"]).startswith("What does this mean?")
+    turns.repair_message_sequence(None, once)
+    more = [row for i in range(8) for row in _round(f"more-{i}")]
+    restarted = cc.ContextCompressor(model="test/model", config_context_length=100_000,
+                                     protect_first_n=compressor.protect_first_n, protect_last_n=3, quiet_mode=True)
+    restarted.tail_token_budget = 50
+    restarted.compress([*once, *more], force=True)
+    assert len(prompts) == 2
+    previous = prompts[1].partition("PREVIOUS SUMMARY:")[2].partition("NEW TURNS TO INCORPORATE:")[0]
+    assert "Check the forecast." in previous
+
+
+def test_quoted_handoff_on_replayed_tool_call_keeps_one_live_boundary(handoff):
+    compressor, carrier = handoff
+    call, _ = _round("latest")
+    text = "The file says: " + carrier["content"]
+    call["content"] = text
+    call["anthropic_content_blocks"] = [
+        {"type": "text", "text": text},
+        {"type": "tool_use", "id": "latest", "name": "terminal", "input": {}},
+    ]
+    compressor._merge_summary_into_tail_row(call, cc.SUMMARY_PREFIX + "\nCheck the forecast.", "assistant", False)
+
+    blocks = call["anthropic_content_blocks"]
+    assert [b["id"] for b in blocks if b["type"] == "tool_use"] == ["latest"]
+    wire = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert wire.count(cc._MERGED_SUMMARY_DELIMITER) == 1
+    assert "Plan a train trip." in wire and "Check the forecast." in wire

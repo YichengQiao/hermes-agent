@@ -16,6 +16,10 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
+from session_rules.handoff import (
+    _INFLIGHT_TASK_REPLAY_HEADER, _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
+    _content_text_for_contains, _part_text, _with_part_text, quote_handoff_markers,
+)
 from session_rules.prompt_commands import typed_prompt_command
 from session_rules.recovery import (
     PROVISIONAL_FINISH_REASONS, is_projected_orphan, project_partial_batches, project_store_read_batches,
@@ -408,25 +412,6 @@ _BACKGROUND_PROCESS_NOTIFICATION_PREFIX = "[IMPORTANT: Background process "
 HOOK_WAKE_PREFIX = "[IMPORTANT: Shell hook wake."
 
 
-# Explicit end boundary: weak models otherwise read quoted headers as fresh
-# user input or replay an assistant-role summary as their own output.
-_SUMMARY_END_MARKER = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
-
-# Merged-into-tail case: prior tail content is kept BEFORE the summary inside
-# these delimiters, so the summary prefix is not at content start.
-_MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new message]"
-_MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
-
-# Prefixes the copy of a still-running request that compaction re-states after the handoff boundary
-# (#100818): SUMMARY_PREFIX tells the model to do nothing when no user message follows the summary.
-# The copy is its own user row (flagged INFLIGHT_TASK_RESTATEMENT in display_metadata, so a human
-# pasting the text is never mistaken for it) or sits right after a carrier's LAST end marker, where
-# only the compressor writes. The frame is for the model: transcripts show the request once, as typed.
-_INFLIGHT_TASK_REPLAY_HEADER = (
-    "[STILL IN PROGRESS — this is the active request, restated after the "
-    "compaction boundary because it was not finished yet. Continue it; do not "
-    "start over.]"
-)
 INFLIGHT_TASK_RESTATEMENT = "compaction_inflight_task_restatement"
 
 # Bracketed head every shipped handoff prefix opens with. When the model re-emits the
@@ -510,23 +495,6 @@ _HISTORICAL_SUMMARY_PREFIXES = (
     "there. Respond ONLY to the latest user message that appears AFTER this summary. The current session "
     "state (files, config, etc.) may reflect work described here — avoid repeating it:",
 )
-
-
-def _part_text(item: Any) -> Optional[str]:
-    """Text of a content part: the string itself, a dict's ``text``, else None."""
-    return item if isinstance(item, str) else item.get("text") if isinstance(item, dict) else None
-
-
-def _with_part_text(item: Any, text: str) -> Any:
-    """Copy of a content part carrying ``text`` (string parts become the text itself)."""
-    return {**item, "text": text} if isinstance(item, dict) else text
-
-
-def _content_text_for_contains(content: Any) -> str:
-    """Return a best-effort text view of message content (for substring checks only)."""
-    if isinstance(content, list):
-        return "\n".join(t for t in map(_part_text, content) if isinstance(t, str) and t)
-    return "" if content is None else content if isinstance(content, str) else str(content)
 
 
 def _starts_with_summary_prefix(text: str, paraphrased: bool = False) -> bool:
@@ -644,15 +612,16 @@ def _is_context_summary_message(message: Any) -> bool:
     kind = classify_summary_content(text, paraphrased=_may_carry_paraphrased_handoff(message))
     if kind != "merged":
         return kind is not None
-    # A summary merged into a notification would lead it, ahead of the notification banner.
-    if message.get("role") == "user" and text.startswith(_BACKGROUND_PROCESS_NOTIFICATION_PREFIX):
-        return False
-    # The writer opens a row with the prior-context header. Alternation repair can put a
-    # reply and a newline before it. An inline quote cannot be that join. Older carriers
-    # without the opening header still use the delimiter alone.
+    # A user carrier starts with the summary or the prior-context header. Pasted logs
+    # and runtime notices can quote that same header on a later line (#175511).
     prior = text.partition(_MERGED_SUMMARY_DELIMITER)[0]
-    return (_MERGED_PRIOR_CONTEXT_HEADER not in prior or prior.startswith(_MERGED_PRIOR_CONTEXT_HEADER)
-            or "\n" + _MERGED_PRIOR_CONTEXT_HEADER in prior)
+    if prior.startswith(_MERGED_PRIOR_CONTEXT_HEADER) or _starts_with_summary_prefix(prior):
+        return True
+    # Assistant repair may join a reply and the carrier with a newline. Older
+    # assistant carriers without a header still use the delimiter alone.
+    return message.get("role") == "assistant" and (
+        _MERGED_PRIOR_CONTEXT_HEADER not in prior or "\n" + _MERGED_PRIOR_CONTEXT_HEADER in prior
+    )
 
 
 def _may_carry_paraphrased_handoff(message: Mapping[str, Any]) -> bool:
@@ -1522,6 +1491,10 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     text_kept = not new_content  # nothing to lose
     if isinstance(prev_content, str) and isinstance(new_content, str):
         text_kept = True
+        # Reload can join a standalone summary to a tool call quoting a different
+        # transcript. Only the first row owns the handoff in the combined text.
+        if _MERGED_SUMMARY_DELIMITER in new_content and _is_context_summary_message(prev):
+            new_content = quote_handoff_markers(new_content)
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
         prev["content"] = joined
         # A falsy new_content leaves ``joined`` == prev_content; that is not a rewrite.

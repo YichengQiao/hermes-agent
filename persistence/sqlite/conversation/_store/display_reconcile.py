@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -74,8 +75,41 @@ def prepare_display_keys(holder, sid):
         return None
 
 
+# sqlite3_step releases the GIL for each result row. Return a page of writer-side
+# metadata in one step, keeping message bodies and their hashing off this path.
+# SQLite's default JSON formatting can round a subsecond timestamp. Keep enough
+# digits to round-trip a REAL before comparing it with the reader's stamp.
+_METADATA = ("id", "timestamp", "display_order", "display_identity", "message_uid",
+             "absorbed_message_uids", "_compressed_summary", "active", "compacted")
+_META_PAGE = f"SELECT {_FIELDS}" + _SCAN + " ORDER BY id LIMIT 256"
+_PACKED = (
+    "SELECT json_group_array(json_array(id, "
+    "CASE WHEN typeof(timestamp)='real' THEN printf('%!.26g', timestamp) END, display_order, "
+    "CASE WHEN typeof(display_identity)='blob' THEN hex(display_identity) END, "
+    "message_uid, absorbed_message_uids, _compressed_summary, active, compacted)) "
+    f"FROM ({_META_PAGE})"
+)
+
+
+def _metadata_page(conn, params):
+    try:
+        packed = conn.execute(_PACKED, params).fetchone()[0]
+    except sqlite3.OperationalError:
+        # Legacy BLOBs in text columns cannot be encoded by json_array.
+        with closing(conn.execute(_META_PAGE, params)) as rows:
+            yield from rows
+        return
+    for values in json.loads(packed):
+        row = dict(zip(_METADATA, values))
+        if row["timestamp"] is not None:
+            row["timestamp"] = float(row["timestamp"])
+        if row["display_identity"] is not None:
+            row["display_identity"] = bytes.fromhex(row["display_identity"])
+        yield row
+
+
 def reconciliation_scan(holder, conn, sid, prepared):
-    """Return the paged query and its key lookup. A missed row always uses the writer's payload."""
+    """Return a page reader and its key lookup. A missed row always uses the writer's payload."""
     keys = {}
     if prepared is not None:
         revision = conn.execute(_REVISION, (sid,)).fetchone()
@@ -90,5 +124,11 @@ def reconciliation_scan(holder, conn, sid, prepared):
             row = conn.execute(_FULL + " FROM messages WHERE id = ?", (row["id"],)).fetchone()
         return _keys(holder, row)
 
-    select = f"SELECT {_FIELDS}" if keys else _FULL
-    return select + _SCAN + " ORDER BY id LIMIT 1000", lookup
+    def rows_after(last_id):
+        if keys:
+            yield from _metadata_page(conn, (sid, last_id))
+        else:
+            with closing(conn.execute(_FULL + _SCAN + " ORDER BY id LIMIT 1000", (sid, last_id))) as rows:
+                yield from rows
+
+    return rows_after, lookup

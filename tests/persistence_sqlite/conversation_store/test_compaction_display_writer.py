@@ -6,7 +6,7 @@ from threading import Event
 import pytest
 
 from persistence.sqlite.conversation._store import display_reconcile, messages as m, uid_carry
-from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.sessions import create_session, get_session
 
 
 @pytest.fixture
@@ -26,6 +26,7 @@ def _seed(db, archived=True):
     return ids
 
 
+@pytest.mark.requires_wal
 @pytest.mark.parametrize(("named", "archived"), [(False, True), (True, True), (False, False)])
 def test_lease_and_concurrent_append_can_commit_during_display_work(store, monkeypatch, named, archived):
     db = store.holder()
@@ -48,7 +49,7 @@ def test_lease_and_concurrent_append_can_commit_during_display_work(store, monke
     with ThreadPoolExecutor(max_workers=1) as pool:
         commit = pool.submit(m.archive_and_compact, db, "s", [
             dict(role="assistant", content="summary", _compressed_summary=True)],
-            watermark=ids[-1], covered_ids=ids[-10:] if named else None)
+            watermark=ids[-1], covered_ids=ids[-10:] if named else None, system_prompt="updated")
         try:
             assert started.wait(20)
             assert store.coordination.refresh_turn_lease(**lease, patience_s=3)
@@ -63,9 +64,11 @@ def test_lease_and_concurrent_append_can_commit_during_display_work(store, monke
             resume.set()
         assert commit.result(timeout=20) == 2
     assert visited == [ids[0]]
+    assert get_session(db, "s")["system_prompt"] == "updated"
     assert [r["content"] for r in m.get_messages(db, "s")] == ["summary", "late"]
 
 
+@pytest.mark.requires_wal
 def test_large_payload_does_not_end_the_scan_or_extend_it_to_concurrent_appends(store, monkeypatch):
     db = store.holder()
     ids = _seed(db)
@@ -86,6 +89,7 @@ def test_large_payload_does_not_end_the_scan_or_extend_it_to_concurrent_appends(
     assert m.get_messages(db, "s")[-1]["content"] == "later"
 
 
+@pytest.mark.requires_wal
 @pytest.mark.parametrize("assignment", ["content = 'edited'", "timestamp = timestamp + 10"])
 def test_writer_does_not_apply_a_key_prepared_before_an_edit(store, monkeypatch, assignment):
     db = store.holder()
@@ -127,3 +131,42 @@ def test_uid_carry_keeps_an_older_forward_link_without_scanning_archived_bodies(
             carried[0]["_row_id"]: (carried[0]["message_uid"], [original])}
         plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + uid_carry._DISPLAY_LINKS, ("s",))]
         assert any("idx_messages_display_page" in step for step in plan), plan
+
+
+@pytest.mark.requires_wal
+def test_writer_reads_history_in_batches_without_losing_subsecond_times(store, monkeypatch):
+    db = store.holder()
+    ids = _seed(db)
+    # A rounded timestamp would change the identity or force another payload read per row.
+    db._execute_write(lambda c: c.execute(
+        "UPDATE messages SET timestamp = timestamp + 0.1234567 WHERE session_id = 's'"))
+    before = db._conn.row_factory
+    fetched = 0
+
+    def count(cursor, row):
+        nonlocal fetched
+        fetched += 1
+        return before(cursor, row)
+
+    monkeypatch.setattr(db._conn, "row_factory", count)
+    m.archive_and_compact(db, "s", [dict(role="assistant", content="summary")],
+                          watermark=ids[-1], system_prompt="After compaction")
+    assert fetched < len(ids) // 2
+    assert get_session(db, "s")["system_prompt"] == "After compaction"
+    rows = db._read_all("SELECT * FROM messages WHERE session_id = 's' ORDER BY id")
+    assert len(rows) == len(ids) + 1
+    for row in rows:
+        assert row["display_identity"] == m._display_identity(m._display_dedupe_key(db, row))
+
+
+@pytest.mark.requires_wal
+def test_legacy_blob_metadata_falls_back_without_losing_the_next_page(store):
+    db = store.holder()
+    ids = _seed(db)
+    db._execute_write(lambda c: c.execute(
+        "UPDATE messages SET absorbed_message_uids = ?, display_identity = NULL WHERE id IN (?, ?)",
+        (b'["older"]', ids[0], ids[-1])))
+    m.archive_and_compact(db, "s", [dict(role="assistant", content="summary")])
+    for rid in (ids[0], ids[-1]):
+        row = db._read_one("SELECT * FROM messages WHERE id = ?", (rid,))
+        assert row["display_identity"] == m._display_identity(m._display_dedupe_key(db, row))

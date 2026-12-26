@@ -1222,13 +1222,12 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prepar
         "SELECT message_uid FROM messages WHERE session_id = ? AND active = 1 AND message_uid IS NOT NULL "
         "GROUP BY message_uid HAVING COUNT(*) > 1", (session_id,))}
     owners: dict[int, str] = {}
-    query, keys_for = reconciliation_scan(holder, conn, session_id, prepared)
+    rows_after, keys_for = reconciliation_scan(holder, conn, session_id, prepared)
     last_id = 0
     while True:
-        rows = conn.execute(query, (session_id, last_id))
         batch_start = last_id
         updates = []
-        for row in rows:
+        for row in rows_after(last_id):
             last_id = row["id"]
             identity, restated = keys_for(row)
             if not row["active"] and not row["compacted"]:
@@ -1251,7 +1250,6 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str, prepar
                 order = last_id
             if order != row["display_order"] or identity != row["display_identity"]:
                 updates.append((order, identity, last_id))
-        rows.close()
         if last_id == batch_start:
             break
         conn.executemany(

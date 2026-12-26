@@ -48,7 +48,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   // flushes into a settled segment.
   const blocks: LiveBlock[] = groupedSegments(streamSegments).map((msg, i) => ({ key: `seg:${i}`, msg }))
 
-  if (activeTools.length) {
+  if (activeTools.length && !ui.focusView) {
     blocks.push({ key: 'active-tools', msg: { kind: 'trail', role: 'system', text: '' }, tools: activeTools })
   }
 

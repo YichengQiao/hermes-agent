@@ -1,4 +1,10 @@
-import type { MessageCompletePayload, SubagentEventPayload, ToolLabel } from '@hermes/shared/gateway-events'
+import { stripAnsi } from '@hermes/shared/ansi'
+import type {
+  MessageCompletePayload,
+  SubagentEventPayload,
+  ToolCompletePayload,
+  ToolLabel
+} from '@hermes/shared/gateway-events'
 import type { SessionInterruptResponse } from '@hermes/shared/gateway-types'
 
 import {
@@ -977,41 +983,39 @@ class TurnController {
     this.pulseReasoningStreaming()
   }
 
-  recordToolComplete(
-    toolId: string,
-    fallbackName?: string,
-    summary?: string,
-    duration?: number,
-    todos?: unknown,
-    resultText?: string,
-    labels?: ToolLabel[]
-  ) {
+  recordToolComplete(payload: ToolCompletePayload) {
     if (this.interrupted) {
       return
     }
 
-    this.recordTodos(todos)
-    const lines = this.completeTool(toolId, fallbackName, summary, duration, resultText, labels)
+    this.recordTodos(payload.todos)
+    const { focusView, inlineDiffs } = getUiState()
+    const { tool_id: id, name, inline_diff: diff } = payload
 
-    this.pendingSegmentTools = [...this.pendingSegmentTools, ...lines]
-    this.flushPendingToolsIntoLastSegment()
-    this.publishToolState()
-  }
+    // Edit events still arrive in focus view. Retire the active call without
+    // replacing its hidden diff with a tool row containing the same result.
+    if (diff && focusView) {
+      this.activeTools = this.activeTools.filter(tool => tool.id !== id)
+      this.publishToolState()
 
-  recordInlineDiffToolComplete(
-    diffText: string,
-    toolId: string,
-    fallbackName?: string,
-    duration?: number,
-    resultText?: string,
-    labels?: ToolLabel[]
-  ) {
-    if (this.interrupted) {
       return
     }
 
-    this.flushStreamingSegment()
-    this.pushInlineDiffSegment(diffText, this.completeTool(toolId, fallbackName, '', duration, resultText, labels))
+    const preview = diff && inlineDiffs ? stripAnsi(diff).trim() : ''
+    const result = payload.result_text ? stripAnsi(payload.result_text) : undefined
+    const duration = payload.duration_s ?? undefined
+    const labels = payload.labels ?? undefined
+
+    if (preview) {
+      this.flushStreamingSegment()
+      this.pushInlineDiffSegment(preview, this.completeTool(id, name, '', duration, result, labels))
+    } else {
+      const lines = this.completeTool(id, name, payload.summary ?? undefined, duration, result, labels)
+
+      this.pendingSegmentTools = [...this.pendingSegmentTools, ...lines]
+      this.flushPendingToolsIntoLastSegment()
+    }
+
     this.publishToolState()
   }
 

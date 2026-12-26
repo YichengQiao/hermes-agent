@@ -134,6 +134,49 @@ def test_tool_events_drive_progress_and_complete_callbacks(make_agent):
     assert completes == [("c1", "read_file", {"path": "notes.txt"}, "{}")]
 
 
+@pytest.mark.parametrize("mode", ["default", "focus", "disabled", "quiet"])
+def test_gateway_edit_preview_respects_cli_display_mode(make_agent, monkeypatch, mode):
+    import cli
+    from hermes_cli.cli_single_query import _configure_quiet_agent
+
+    printed = []
+    monkeypatch.setattr(cli, "_cprint", lambda text, *a, **kw: printed.append(text))
+    host = cli.HermesCLI.__new__(cli.HermesCLI)
+    host._inline_diffs_enabled = mode != "disabled"
+    host._focus_view_enabled = False
+    agent, _ = make_agent([
+        frame("tool.complete", {"tool_id": "c1", "name": "write_file", "inline_diff": "@@ -0,0 +1 @@\n+alpha\n"}),
+        frame("message.complete", {"text": "DONE", "outcome": "completed"}),
+    ], tool_complete_callback=host._on_tool_complete if host._inline_diffs_enabled else None)
+    agent.inline_diff_callback = host._print_inline_diff
+    # Focus can change on an already connected CLI.
+    host._focus_view_enabled = mode == "focus"
+    if mode == "quiet":
+        _configure_quiet_agent(agent)
+
+    assert agent.run_conversation("write it")["final_response"] == "DONE"
+    assert "\n".join(printed).count("+alpha") == (1 if mode == "default" else 0)
+
+
+def test_focus_hides_local_patch_preview_and_releases_snapshot(monkeypatch):
+    import cli
+
+    printed = []
+    monkeypatch.setattr(cli, "_cprint", lambda text, *a, **kw: printed.append(text))
+    host = cli.HermesCLI.__new__(cli.HermesCLI)
+    host._inline_diffs_enabled = True
+    host._pending_edit_snapshots = {"c1": object()}
+    result = json.dumps({"diff": "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"})
+    host._focus_view_enabled = True
+    host._on_tool_complete("c1", "patch", {}, result)
+    assert not host._pending_edit_snapshots
+    assert not printed
+
+    host._focus_view_enabled = False
+    host._on_tool_complete("c2", "patch", {}, result)
+    assert "new" in "\n".join(printed)
+
+
 def test_approval_request_calls_cli_approval_callback_then_responds(make_agent):
     from tools.terminal_tool import set_approval_callback
     seen = []

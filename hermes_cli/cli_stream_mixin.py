@@ -662,9 +662,15 @@ class CLIStreamMixin:
         self._stream_box_live = False
         self._release_held_status_lines()
 
+    def _show_edit_preview(self) -> bool:
+        # Focus can change after the gateway callbacks have been wired.
+        return getattr(self, "_inline_diffs_enabled", True) and not getattr(self, "_focus_view_enabled", False)
+
     @worker_output
     def _print_inline_diff(self, diff: str) -> None:
         """The gateway's ``tool.complete.inline_diff`` (``GatewayAgent.inline_diff_callback``)."""
+        if not self._show_edit_preview():
+            return
         from cli import _cprint
         from hermes_cli.cli_modern_layout import diff_printer
         emit = diff_printer(_cprint)
@@ -989,6 +995,8 @@ class CLIStreamMixin:
                 except Exception:
                     pass
         snapshot = self._pending_edit_snapshots.pop(tool_call_id, None)
+        if not self._show_edit_preview():
+            return
         try:
             from agent.display import render_edit_diff_with_delta
             from hermes_cli.cli_modern_layout import diff_printer

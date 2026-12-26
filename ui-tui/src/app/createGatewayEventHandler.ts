@@ -1673,31 +1673,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           flushAbandonedClarify()
         }
 
-        const inlineDiffText =
-          ev.payload.inline_diff && getUiState().inlineDiffs ? stripAnsi(String(ev.payload.inline_diff)).trim() : ''
-
-        const resultText = ev.payload.result_text ? stripAnsi(String(ev.payload.result_text)) : undefined
-
-        if (inlineDiffText) {
-          turnController.recordInlineDiffToolComplete(
-            inlineDiffText,
-            ev.payload.tool_id,
-            ev.payload.name,
-            ev.payload.duration_s ?? undefined,
-            resultText,
-            ev.payload.labels ?? undefined
-          )
-        } else {
-          turnController.recordToolComplete(
-            ev.payload.tool_id,
-            ev.payload.name,
-            ev.payload.summary ?? undefined,
-            ev.payload.duration_s ?? undefined,
-            ev.payload.todos ?? undefined,
-            resultText,
-            ev.payload.labels ?? undefined
-          )
-        }
+        turnController.recordToolComplete(ev.payload)
 
         return turnController.pushImageSegment(ev.payload.image_path, ev.payload.tool_id)
       }

@@ -558,6 +558,7 @@ class ToolCallGuardrailController:
         """
         is_plain_str = isinstance(result, str)
         signature = ToolCallSignature.from_call(tool_name, _coerce_args(args))
+        result_len = len(result) if is_plain_str else 0
         result_hash = _result_hash(result, tool_name) if is_plain_str else ""
 
         repeated = is_plain_str and (signature, result_hash) == (
@@ -567,7 +568,7 @@ class ToolCallGuardrailController:
             self._identical_streak_count += 1
         else:
             self._identical_streak_body_dropped = False
-            self._identical_streak_result_len = len(result) if is_plain_str else 0
+            self._identical_streak_result_len = result_len
             # New streak; non-string (multimodal) results never form one.
             self._identical_streak_sig = signature if is_plain_str else None
             self._identical_streak_result_hash = result_hash
@@ -608,7 +609,7 @@ class ToolCallGuardrailController:
             kind = "identical_success_streak"
 
         stub = None
-        if repeated and not failed and len(result) >= IDENTICAL_RESULT_STUB_MIN_CHARS:
+        if repeated and not failed and result_len >= IDENTICAL_RESULT_STUB_MIN_CHARS:
             if self._identical_streak_body_dropped:  # deliver this one whole; later repeats refer to it
                 self._identical_streak_body_dropped = False
                 self._identical_streak_first_call_id = tool_call_id or ""

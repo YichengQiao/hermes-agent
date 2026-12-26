@@ -94,3 +94,41 @@ def test_quoted_end_marker_does_not_suppress_restatement() -> None:
     out = _make_compressor()._reappend_inflight_user_task(
         [{"role": "system", "content": "You are Hermes."}, leading], {"role": "user", "content": "do_the_thing"})
     assert len(out) == 2 and out[1]["content"] == before
+
+
+@pytest.mark.parametrize("fence", ["```", "  ~~~log", "````md\n```"])
+def test_fenced_example_does_not_take_the_place_of_the_handoff(fence):
+    close = "~~~~" if "~" in fence else "````"
+    body = f"{SUMMARY_PREFIX}\n## State\n{fence}\n{_SUMMARY_END_MARKER}\n{close}\n## Pending\nCheck results."
+    stored = body + "\n\n" + _SUMMARY_END_MARKER
+    task = {"role": "user", "content": "Did the migration tests pass?"}
+    compressor = _make_compressor()
+    out = compressor._reappend_inflight_user_task([{"role": "assistant", "content": stored}], task)
+    assert sum(task["content"] in row["content"] for row in out) == 1
+    assert compressor._strip_summary_prefix(stored).endswith("Check results.")
+    assert MicroCompactionMixin._rolling_summary_from_marker(stored).endswith("Check results.")
+    assert turns._handoff_only_content(stored) == stored
+
+
+def test_fenced_delimiter_in_prior_reply_and_marker_in_live_request():
+    prior = "Example:\n```text\n" + _MERGED_SUMMARY_DELIMITER + "\n```"
+    carrier = {"role": "assistant", "content": prior}
+    compressor = _make_compressor()
+    summary = SUMMARY_PREFIX + "\n## Goal\nFind the issue."
+    compressor._merge_summary_into_tail_row(carrier, summary, "assistant", False)
+    assert turns._strip_context_summary_handoff_message(carrier)["content"] == prior
+    assert turns._handoff_only_content(carrier["content"]) == summary + "\n\n" + _SUMMARY_END_MARKER
+
+    ask = "Explain this:\n```\n" + _SUMMARY_END_MARKER + "\n```"
+    leading = {"role": "user", "content": ask}
+    compressor._merge_summary_into_tail_row(leading, summary, "user", True)
+    before = leading["content"]
+    out = compressor._reappend_inflight_user_task([leading], {"role": "user", "content": ask})
+    assert len(out) == 1 and out[0]["content"] == before
+
+
+def test_unclosed_fence_does_not_hide_the_writer_boundary():
+    body = SUMMARY_PREFIX + "\n## State\n```log\ntruncated output"
+    carrier = body + "\n\n" + _SUMMARY_END_MARKER + "\n\nWhat happened?"
+    live = turns._strip_context_summary_handoff_message({"role": "user", "content": carrier})
+    assert live["content"] == "What happened?"

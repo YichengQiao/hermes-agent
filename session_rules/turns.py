@@ -16,6 +16,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
+from session_rules.summary_markers import marker_line_start
 
 logger = logging.getLogger(__name__)
 
@@ -470,25 +471,20 @@ _MERGED_PRIOR_CONTEXT_HEADER = "[PRIOR CONTEXT — for reference only; not a new
 _MERGED_SUMMARY_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
 
 
-def _split_after_marker_line(text: str, marker: str) -> str | None:
-    """Text after the first line starting with *marker*, or None when no line matches.
-
-    Markers are emitted on their own lines, so only a line-start match claims the
-    boundary: a marker quoted mid-line (log excerpt, code span) stays data (#165277).
-    """
-    match = re.search(r"^" + re.escape(marker), text, re.MULTILINE)
-    if match is None:
+def _split_after_marker_line(text: str, marker: str, *, last: bool = False) -> str | None:
+    """Text following a boundary line, ignoring inline and fenced quotes (#165277)."""
+    start = marker_line_start(text, marker, last=last)
+    if start is None:
         return None
-    line_end = text.find("\n", match.start())
+    line_end = text.find("\n", start)
     return "" if line_end == -1 else text[line_end + 1:]
 
 
 def _truncate_before_marker_line(text: str, marker: str) -> str | None:
-    """Text before the first line starting with *marker*, or None when no line matches."""
-    match = re.search(r"^" + re.escape(marker), text, re.MULTILINE)
-    if match is None:
-        return None
-    return text[:match.start()]
+    """Text before the first boundary line, or None when no line matches."""
+    start = marker_line_start(text, marker)
+    return None if start is None else text[:start]
+
 
 # Prefixes the copy of a still-running request that compaction re-states after the handoff boundary
 # (#100818): SUMMARY_PREFIX tells the model to do nothing when no user message follows the summary.
@@ -961,9 +957,9 @@ def carrier_restates_inflight_request(message: Any) -> bool:
     (marker + replay) in its prior context; a request quoted inside the summary does not count."""
     if not _is_context_summary_message(message):
         return False
-    _, boundary, remainder = _content_text_for_contains(message.get("content")).rpartition(_SUMMARY_END_MARKER)
-    rest = remainder.lstrip()
-    return bool(boundary and rest.startswith(_INFLIGHT_TASK_REPLAY_HEADER)
+    text = _content_text_for_contains(message.get("content"))
+    rest = (_split_after_marker_line(text, _SUMMARY_END_MARKER, last=True) or "").lstrip()
+    return bool(rest.startswith(_INFLIGHT_TASK_REPLAY_HEADER)
                 and rest.removeprefix(_INFLIGHT_TASK_REPLAY_HEADER).strip())
 
 

@@ -754,6 +754,16 @@ export class JsonRpcGatewayClient {
     }
   }
 
+  /** An idle attachment may never see a live frame before disconnect. Its snapshot is
+   * a starting point (including zero), never permission to skip or rewind observed events. */
+  protected seedReplayCursor(sid: string, epoch: string, seq: unknown): void {
+    if (!this.options.replay || !epoch || this.lastSeenSeq.has(sid) || this.replayHold?.has(sid)) { return }
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) { return }
+
+    this.adoptSessionReplayEpoch(sid, epoch)
+    this.advanceCursor(sid, seq)
+  }
+
   /** Move a session's cursor to `seq` as its most recent; retire the least recently advanced. */
   private advanceCursor(sid: string, seq: number): void {
     this.lastSeenSeq.delete(sid)
@@ -1118,12 +1128,15 @@ export class JsonRpcGatewayClient {
       // next reconnect believe nothing was missed; drop it and tell the
       // consumer to re-resume for a snapshot. A legacy backend reports a
       // bare `truncated` instead; that skips the window below (#100122).
-      // The session's epoch goes with its cursor: it only ever qualifies that cursor, and the
-      // re-resumed session's next live frame re-establishes both. Keeping it leaked one entry per
-      // session ever observed on this client.
+      // Route the gap to the owner of the dropped cursor. A restarted session's
+      // new epoch in the payload may not be known to this viewer yet.
+      const cursorEpoch = this.replayEpochBySession.get(sid)
       this.lastSeenSeq.delete(sid)
       this.replayEpochBySession.delete(sid)
-      this.dispatchEvent({ type: 'session.replay_gap', session_id: sid, payload: { replay_epoch: sessionEpoch, latest_seq: result.latest_seq } })
+      this.dispatchEvent({
+        type: 'session.replay_gap', session_id: sid, replay_epoch: cursorEpoch,
+        payload: { replay_epoch: sessionEpoch, latest_seq: result.latest_seq }
+      })
 
       return true
     }

@@ -1493,7 +1493,10 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
         text_kept = True
         # Reload can join a standalone summary to a tool call quoting a different
         # transcript. Only the first row owns the handoff in the combined text.
-        if _MERGED_SUMMARY_DELIMITER in new_content and _is_context_summary_message(prev):
+        quotes_handoff = _MERGED_SUMMARY_DELIMITER in new_content or (
+            _SUMMARY_END_MARKER in new_content and not _starts_with_summary_prefix(new_content.lstrip())
+        )
+        if quotes_handoff and _is_context_summary_message(prev):
             new_content = quote_handoff_markers(new_content)
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
         prev["content"] = joined

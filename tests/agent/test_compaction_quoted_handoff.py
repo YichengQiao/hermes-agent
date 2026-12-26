@@ -135,3 +135,31 @@ def test_quoted_handoff_on_replayed_tool_call_keeps_one_live_boundary(handoff):
     wire = "".join(b["text"] for b in blocks if b["type"] == "text")
     assert wire.count(cc._MERGED_SUMMARY_DELIMITER) == 1
     assert "Plan a train trip." in wire and "Check the forecast." in wire
+
+
+def test_replay_header_in_a_later_text_part_belongs_to_the_quote(handoff):
+    compressor, carrier = handoff
+    before, frame, after = carrier["content"].partition(cc._INFLIGHT_TASK_REPLAY_HEADER)
+    assert frame
+    question = {"role": "user", "content": [
+        {"type": "text", "text": "What does this mean?\n" + before},
+        {"type": "text", "text": frame + after},
+    ]}
+    own = {"role": "user", "content": cc.SUMMARY_PREFIX + "\nWeather.\n" + cc._SUMMARY_END_MARKER}
+    compressor._reappend_inflight_user_task([own], question)
+    assert cc._request_text_as_typed(own["content"]).startswith("What does this mean?")
+    assert "Find the next train." in own["content"]
+    assert question["content"][1]["text"] == frame + after
+
+
+def test_repaired_tool_call_quoting_a_standalone_handoff_does_not_create_a_task(handoff):
+    compressor, _ = handoff
+    own = {"role": "assistant", "content": cc.SUMMARY_PREFIX + "\nWeather.\n" + cc._SUMMARY_END_MARKER}
+    quoted = {"role": "user", "content": cc.SUMMARY_PREFIX + "\nTransport.\n" + cc._SUMMARY_END_MARKER}
+    compressor._reappend_inflight_user_task([quoted], {"role": "user", "content": "Find the next train."})
+    call, result = _round("read")
+    call["content"] = "The file says: " + quoted["content"]
+    merged, _ = turns._merge_consecutive_assistants([own, call, result])
+    assert len(merged) == 2
+    assert "Find the next train." in merged[0]["content"]
+    assert compressor._find_inflight_user_task(merged) is None

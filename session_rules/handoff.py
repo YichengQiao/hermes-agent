@@ -42,16 +42,28 @@ def _content_text_for_contains(content: Any) -> str:
 
 def quote_handoff_markers(content: Any) -> Any:
     """Keep a nested transcript from closing a new handoff or starting a second replay."""
-    def quoted(text: str) -> str:
-        if _MERGED_SUMMARY_DELIMITER not in text and _SUMMARY_END_MARKER not in text:
-            return text
-        # A frame at the start belongs to the current replay, even if its body quotes another.
-        lead = _INFLIGHT_TASK_REPLAY_HEADER if text.startswith(_INFLIGHT_TASK_REPLAY_HEADER) else ""
+    # A quoted handoff may span several text parts. Only the whole message
+    # can open with a live replay frame, not each part independently.
+    text = _content_text_for_contains(content)
+    if _MERGED_SUMMARY_DELIMITER not in text and _SUMMARY_END_MARKER not in text:
+        return content
+
+    def quoted(text: str, first: bool) -> str:
+        lead = _INFLIGHT_TASK_REPLAY_HEADER if first and text.startswith(_INFLIGHT_TASK_REPLAY_HEADER) else ""
         body = text[len(lead):]
         for marker in (_MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER, _INFLIGHT_TASK_REPLAY_HEADER):
             body = body.replace(marker, marker.replace("[", "(").replace("]", ")").replace("---", "--"))
         return lead + body
 
-    if isinstance(content, list):
-        return [_with_part_text(part, quoted(text)) if isinstance(text := _part_text(part), str) else part for part in content]
-    return quoted(content) if isinstance(content, str) else content
+    if not isinstance(content, list):
+        return quoted(content, True) if isinstance(content, str) else content
+
+    parts = []
+    first = True
+    for part in content:
+        value = _part_text(part)
+        if isinstance(value, str) and value.strip():
+            part = _with_part_text(part, quoted(value, first))
+            first = False
+        parts.append(part)
+    return parts

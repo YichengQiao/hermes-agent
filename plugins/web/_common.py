@@ -16,7 +16,7 @@ import httpx
 
 from agent.web_search_provider import WebSearchProvider
 
-SEARCH_LIMIT_CAP = 20  # every vendor here caps max_results at 20 server-side
+SEARCH_LIMIT_CAP = 20  # shared by Parallel and Tavily
 
 
 def provider_env(name: str) -> str:

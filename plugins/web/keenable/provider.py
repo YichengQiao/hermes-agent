@@ -12,13 +12,14 @@ from typing import Any, Dict, List
 from agent.ssl_verify import requests_verify
 
 from plugins.web._common import (
-    SEARCH_LIMIT_CAP, BaseWebSearchProvider, document, http_status_detail, keenable_origin_error, keyless_extract, keyless_search,
+    BaseWebSearchProvider, document, http_status_detail, keenable_origin_error, keyless_extract, keyless_search,
     keyless_variant_schema, page_error, provider_env, run_extract, run_search, search_fail, search_ok, use_keyless, web_hit,
 )
 
 logger = logging.getLogger(__name__)
 
 _KEENABLE_API_URL = "https://api.keenable.ai"
+_MAX_RESULTS = 50  # https://docs.keenable.ai/api-reference/search
 
 
 def _keenable_headers(api_key: str) -> dict[str, str]:
@@ -48,17 +49,21 @@ class KeenableWebSearchProvider(BaseWebSearchProvider):
             logger.info("Keenable search: '%s' (limit=%d)", query, limit)
             # requests freezes its default CA bundle path at its own import; a replaced
             # install environment leaves it dangling, so hand over a live bundle.
+            requested = int(limit)
             response = requests.post(
                 f"{_KEENABLE_API_URL}/v1/search",
-                json={"query": query, "max_results": min(max(1, int(limit)), SEARCH_LIMIT_CAP)},
+                json={"query": query, "max_results": min(max(1, requested), _MAX_RESULTS)},
                 headers=_keenable_headers(api_key), timeout=30, verify=requests_verify(),
             )
             if response.status_code >= 400:
                 return search_fail(f"Keenable search failed: {http_status_detail(response)}")
-            return search_ok([
+            result = search_ok([
                 web_hit(r.get("url") or "", r.get("title") or "", r.get("snippet") or r.get("description") or "", i + 1)
                 for i, r in enumerate(response.json().get("results") or [])
             ])
+            if requested > _MAX_RESULTS:
+                result["data"]["effective_limit"] = _MAX_RESULTS
+            return result
 
         return run_search("Keenable", logger, _body, verbatim_value_error=False)
 

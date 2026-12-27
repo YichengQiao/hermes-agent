@@ -101,19 +101,16 @@ def _local_session_unrestorable(runner: Any, sid: str) -> bool:
     live-but-restoring session or a store read that failed transiently."""
     from gateway.session_authorities import active_authority
     from gateway.session_persistence import authority_persistence
-    from persistence.core.errors import AuthorityRefusal
     from persistence.core.identity import SessionId
     authority = active_authority(runner)
     if authority is None or sid in authority.sessions:
         return False
     try:
-        authority_persistence(authority).bindings.receipt(SessionId(sid))
-    except AuthorityRefusal:
-        return True
+        # receipt() also refuses malformed rows. Only confirmed absence warrants unsubscribe.
+        return not authority_persistence(authority).bindings.binding_marks(SessionId(sid)).policy
     except Exception as exc:
         logger.debug("wake: local session receipt lookup failed for %s: %s", sid, exc)
         return False
-    return False
 
 
 async def admit_internal_event(adapter: Any, event: Any) -> None:

@@ -346,3 +346,33 @@ async def test_transient_local_wake_refusal_rewinds_and_retries(tmp_path, monkey
     subs, unseen = _local_sub_state(task_id, live.source.chat_id)
     assert calls == [1, 1], 'the second tick retries the wake'
     assert len(subs) == 1 and unseen == [], 'the retried wake delivers and advances the cursor'
+
+
+@pytest.mark.asyncio
+async def test_unreadable_local_receipt_keeps_kanban_wake_until_repaired(tmp_path, monkeypatch):
+    from tests.fixtures.storage_holder import policy_key
+    from tests.gateway.test_kanban_wake_scope import _one_notifier_tick
+
+    runner, authority, ref, live, task_id = await _local_notifier_rig(
+        tmp_path, monkeypatch, delivery_mode='notify+wake')
+    authority.sessions.pop(ref.session_id)
+    meta = authority.persistence.state_meta
+    key = policy_key(ref.session_id)
+    receipt = meta.get(key)
+    assert receipt is not None
+    meta.set(key, '{bad json')
+
+    with pytest.MonkeyPatch.context() as tick:
+        await _one_notifier_tick(tick, runner)
+    subs, unseen = _local_sub_state(task_id, live.source.chat_id)
+    assert len(subs) == 1
+    assert len(unseen) == 1
+    assert not _admissions(authority, ref, task_id)
+
+    meta.set(key, receipt)
+    runner._running = True
+    with pytest.MonkeyPatch.context() as tick:
+        await _one_notifier_tick(tick, runner)
+    subs, unseen = _local_sub_state(task_id, live.source.chat_id)
+    assert len(subs) == 1 and unseen == []
+    assert len(_admissions(authority, ref, task_id)) == 1

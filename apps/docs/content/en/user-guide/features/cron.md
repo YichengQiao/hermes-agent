@@ -272,8 +272,8 @@ Each agent run binds its `workdir` to that run's unique task identity. Workdir j
 By default a job's cron expression is read in your agent's timezone (`timezone:` in `config.yaml`). A job can pin its own zone instead, so one agent can serve several markets:
 
 ```bash
-hermes cron create "0 9 * * 1-5" --timezone Asia/Hong_Kong "HK market open brief"
-hermes cron create "0 9 * * 1-5" --timezone America/New_York "US market open brief"
+hermes cron create "0 9 * * 1-5" "HK market open brief" --timezone Asia/Hong_Kong
+hermes cron create "0 9 * * 1-5" "US market open brief" --timezone America/New_York
 ```
 
 - The expression is the pinned zone's **wall clock**: `0 9 * * *` fires at 09:00 in that zone, and stays at 09:00 across that zone's DST changes.

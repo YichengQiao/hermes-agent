@@ -74,7 +74,23 @@ def build_stock_compressor(
     max_tokens: Callable[[EngineOwner], int | None],
     compressor_cls: type["ContextCompressor"],
 ) -> ContextEngine:
-    return compressor_cls(
+    agent_ref = weakref.ref(agent)
+
+    def can_search_session() -> bool:
+        # The session can refresh tools after construction. Match the live tool_call scope.
+        from session_rules.tool_call_entries import TOOL_CALL_NAME
+
+        owner = agent_ref()
+        names = getattr(owner, "valid_tool_names", None) or ()
+        if "session_search" in names:
+            return True
+        if TOOL_CALL_NAME not in names:
+            return False
+        from agent.tool_executor import _tool_search_scoped_names
+
+        return "session_search" in _tool_search_scoped_names(owner)
+
+    compressor = compressor_cls(
         model=agent.model, threshold_percent=cs.threshold,
         protect_first_n=cs.protect_first, protect_last_n=cs.protect_last,
         summary_target_ratio=cs.target_ratio, summary_model_override=None,
@@ -88,6 +104,8 @@ def build_stock_compressor(
         min_tail_user_messages=cs.min_tail_users,
         tail_mode=cs.tail_mode, custom_providers=custom_providers,
     )
+    compressor._session_search_available = can_search_session
+    return compressor
 
 
 def _stock_operations(build: Callable[[], ContextEngine]) -> StockOperations:

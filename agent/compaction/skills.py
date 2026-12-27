@@ -167,16 +167,21 @@ def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = F
     return format_user_quotes(_LEAN_USER_MESSAGES_HEADING, collected, opening_only)
 
 
-def _build_recovery_footer(session_id: str, region_len: int) -> str:
+def _build_recovery_footer(session_id: str, region_len: int, *, can_search: bool = True) -> str:
     """Deterministic pointer to the compacted region in session history.
     state.db keeps every pre-compaction message; naming the session_search re-access path lets the model
     treat compaction as deferred retrieval, not loss."""
     if not session_id:
         return ""
-    return (
+    # The client reads the compacted message count from this section even without search.
+    footer = (
         "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
-        f"The {region_len} compacted message(s) remain fully preserved in "
-        "session history. If you need any detail this summary does not carry "
+        f"The {region_len} compacted message(s) remain fully preserved in session history."
+    )
+    if not can_search:
+        return footer
+    return footer + (
+        " If you need any detail this summary does not carry "
         "(exact command output, file contents, error text, earlier visible messages), recover it with: "
         f"session_search(query='<keywords>', session_id='{session_id}', "
         "role_filter='user,assistant,tool', detail='full') — "
@@ -207,11 +212,11 @@ HARD RULES for this section:
 Spend up to ~{{log_budget}} tokens of the total here — this section is the detailed record; the sections above stay concise.]"""
 
 
-def _build_anchor_index(turns: list[Message]) -> str:
+def _build_anchor_index(turns: list[Message], *, can_search: bool = True) -> str:
     """Regex-harvest exact identifiers from the compacted region (LLM-free); per-category caps, most-frequent first."""
     contents = (_typed_user_text(m["content"]) if m.get("role") == "user" and isinstance(m.get("content"), str) else m.get("content") for m in turns)
     text = "\n".join(c for c in contents if isinstance(c, str) and c)
-    return build_anchor_index(text)
+    return build_anchor_index(text, can_search=can_search)
 
 
 # Message-count window (distinct from the token-based tail boundary) in which a

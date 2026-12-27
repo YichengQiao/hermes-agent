@@ -92,7 +92,7 @@ _ANCHOR_PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
 _ANCHOR_NOISE = frozenset({"@teknium", "@teknium1"})  # session owner, in every transcript
 
 
-def build_anchor_index(text: str) -> str:
+def build_anchor_index(text: str, *, can_search: bool = True) -> str:
     """Rank exact identifiers by frequency, breaking ties by recency."""
     if not text:
         return ""
@@ -121,6 +121,7 @@ def build_anchor_index(text: str) -> str:
     return (
         "\n\n" + _LEAN_ANCHOR_HEADING + "\n"
         + "\n".join(sections)
-        + "\n(Exact identifiers from the compacted region — use these verbatim, "
-        "and as session_search query anchors to recover their full context.)"
+        + "\n(Exact identifiers from the compacted region — use these verbatim"
+        + (", and as session_search query anchors to recover their full context" if can_search else "")
+        + ".)"
     )

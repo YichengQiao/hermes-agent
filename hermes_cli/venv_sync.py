@@ -717,7 +717,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
 
     import pm
     from hermes_cli._launchers import resolve_store_python
-    from hermes_cli.update_lock import UpdateLock, read_live_update
+    from hermes_cli.update_lock import UpdateLock, read_live_update, update_in_progress
 
     current = _launch_venv_is_current(root)
     from pm.environments import owning_home_root
@@ -726,14 +726,16 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     if owner is not None:
         return _prepare_borrowed_launch(root, owner, current=current)
     pending = completion_pending_path(root)
-    owed_to_cli = current and pending.is_file() and _supervised_child()
-    if not _may_retry_completion(root, command, current=current):
+    # A supervised child with current dependencies never retries the tail. Defer its
+    # warning too, including the retry-limit notice, until we know it is still owed.
+    supervised_pending = current and pending.is_file() and _supervised_child()
+    if supervised_pending or not _may_retry_completion(root, command, current=current):
         if not current:
             # No repair ran, so this install is exactly as stale as it was: a relaunch would land
             # back here with the same answer and exec again, forever. Boot on the previous
             # dependency generation, as a launch whose sync failed does.
             return None
-    elif not owed_to_cli and (not current or pending.is_file()):
+    elif not current or pending.is_file():
         # The marker alone first (a process the live update spawned runs under its claim and
         # inherits no checkout lock); install_root still names the checkout whose held lock
         # keeps a dead update's marker (R6: refused as held, never reclaimed).
@@ -779,9 +781,9 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
     if not current or not same:
         publish_launchers(root)
         return _relaunch_target(root, python, same=same)
-    if owed_to_cli:
-        # Left owed, not dropped: say so (once, in the process that boots) where an
-        # operator of the unit will read it.
+    # An update restarts the gateway before its builds finish. Check for a live owner
+    # first, then recheck the pending file in case the updater finished during launch.
+    if supervised_pending and not update_in_progress(root) and pending.is_file():
         print("hermes: a source update is unfinished; run `hermes update` from a shell to finish it",
               file=sys.stderr, flush=True)
     return None

@@ -554,6 +554,46 @@ def test_supervised_launch_leaves_a_pending_tail_to_the_cli(
         assert not pending.is_file()
 
 
+@pytest.mark.parametrize("owner", ["marker", "checkout", "exhausted", "finishing"])
+def test_supervised_launch_warns_only_for_abandoned_completion(
+    tmp_path, monkeypatch, capsys, completion_tail, owner
+):
+    """The updater restarts the gateway before its builds finish (#177400)."""
+    import pm
+    from hermes_cli import _launchers
+    from hermes_cli.update_lock import UpdateLock
+
+    root = _self_checkout(tmp_path, monkeypatch)
+    pending = venv_sync.arm_completion(root)
+    monkeypatch.setenv("HERMES_SUPERVISED_CHILD", "1")
+    monkeypatch.setattr(pm, "venv_is_current", lambda **kw: True)
+
+    def resolve(*args, **kwargs):
+        if owner == "finishing":
+            venv_sync.clear_completion(root)
+        return Path(sys.executable)
+
+    monkeypatch.setattr(_launchers, "resolve_store_python", resolve)
+    lock = UpdateLock(install_root=root, checkout_first=False)
+    if owner == "exhausted":
+        venv_sync._completion_attempts_path(root).write_text(f"{venv_sync.COMPLETION_RETRY_MAX_ATTEMPTS}\n")
+    if owner in {"marker", "exhausted"}:
+        assert lock.acquire()
+    elif owner == "checkout":
+        assert lock.acquire_checkout(root)
+    try:
+        assert venv_sync.prepare_launch(root, ["gateway", "run"]) is None
+        assert "run `hermes update`" not in capsys.readouterr().err
+    finally:
+        lock.release()
+
+    if owner != "finishing":
+        assert pending.is_file()
+        assert venv_sync.prepare_launch(root, ["gateway", "run"]) is None
+        assert capsys.readouterr().err.count("run `hermes update`") == 1
+    assert completion_tail == []
+
+
 def test_supervised_launch_with_stale_dependencies_still_syncs(
     tmp_path, monkeypatch, completion_tail
 ):

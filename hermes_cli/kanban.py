@@ -970,13 +970,22 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     )
 
 
-def _commented(conn, reason: Optional[str], author, prefix: str, op):
-    """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
+def _commented(conn, reason: Optional[str], author, prefix: str, op, *, after_success=False):
+    """A guarded sweep must not post a hold reason to a worker that won the claim."""
     def run(tid):
+        if after_success and not op(tid):
+            return False
         if reason:
             kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
-        return op(tid)
+        return True if after_success else op(tid)
     return run
+
+
+def _park_failure(conn, verb, tid, expected):
+    message = f"cannot {verb} {tid}"
+    if expected and (task := kb.get_task(conn, tid)) and task.status not in expected:
+        return f"{message} (status is now {task.status})"
+    return message
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
@@ -1001,9 +1010,11 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
+        expected = getattr(args, "if_status", None)
         op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid),
+            expected_statuses=expected), after_success=bool(expected))
+        return _bulk_apply(ids, op, ok_msg, lambda tid: _park_failure(conn, "block", tid, expected))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1020,9 +1031,12 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
+        expected = getattr(args, "if_status", None)
         op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until,
+            expected_statuses=expected), after_success=bool(expected))
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}",
+                           lambda tid: _park_failure(conn, "schedule", tid, expected))
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:

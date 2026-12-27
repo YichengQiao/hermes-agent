@@ -77,6 +77,8 @@ def _bulk_ids(verb: str):
 
 
 _TASK_ID = _arg("task_id")
+_IF_STATUS = _arg("--if-status", action="append", choices=sorted(kc.VALID_STATUSES),
+                  help="Only change a task still in this status. Repeat to allow any of several statuses.")
 _TASK_IDS = _arg("task_ids", nargs="+")
 _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
@@ -314,6 +316,7 @@ _SPECS = [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason (also appended as a comment)"),
         _bulk_ids("block"),
+        _IF_STATUS,
         _arg("--kind", choices=sorted(kc.VALID_BLOCK_KINDS),
              help="Typed block reason. 'dependency' waits in todo (auto-promoted when "
                   "parents finish, no human); 'needs_input'/'capability' go to "
@@ -328,6 +331,7 @@ _SPECS = [
              help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
                   "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
+        _IF_STATUS,
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),

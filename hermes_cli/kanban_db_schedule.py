@@ -159,6 +159,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    expected_statuses: list[str] | None = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -167,7 +168,8 @@ def schedule_task(
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
+    write, so the caller learns its park would have had no timer.
+    ``expected_statuses`` narrows the allowed source states at write time."""
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)
@@ -183,6 +185,9 @@ def schedule_task(
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
         """
+        if expected_statuses is not None:
+            sql += " AND status IN (" + ", ".join("?" for _ in expected_statuses) + ")"
+            params.extend(expected_statuses)
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))

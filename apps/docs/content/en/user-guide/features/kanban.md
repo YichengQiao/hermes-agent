@@ -431,6 +431,19 @@ hermes kanban unblock  t_abc t_def
 hermes kanban block    t_abc "need input" --ids t_def t_hij
 ```
 
+If a sweep should leave newly claimed work alone, pass `--if-status ready` to
+`block` or `schedule`. Repeat the flag to allow several source statuses.
+
+```bash
+hermes kanban block t_abc "needs input" --if-status ready
+hermes kanban schedule t_abc "wait for the next batch" --ids t_def --if-status todo --if-status ready
+```
+
+Each task is checked inside its own write transaction. A mismatch leaves the
+task, its run and its comments untouched. The command continues with the other
+IDs and exits nonzero if any task failed. The flag only narrows the transitions
+the command already allows.
+
 :::note[Where an unblocked task lands]
 `unblock` restores the safe source phase: **`review`** for reviewer-origin work
 whose parents are complete, **`ready`** for implementation work whose parents

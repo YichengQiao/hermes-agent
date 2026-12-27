@@ -321,3 +321,48 @@ def test_schedule_bogus_until_exits_nonzero(kanban_home, capsys):
     assert "unparseable until" in capsys.readouterr().err
     with kbc.connect() as conn:
         assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule"])
+def test_park_if_status_preserves_a_new_claim_and_continues_the_batch(kanban_home, capsys, verb):
+    with kbc.connect_closing() as conn:
+        claimed_id = kb.create_task(conn, title="first", assignee="ops")
+        ready_id = kb.create_task(conn, title="second", assignee="ops")
+        assert kb.get_task(conn, claimed_id).status == "ready"
+        with kbc.connect_closing() as dispatcher:
+            claimed = kb.claim_task(dispatcher, claimed_id, claimer="dispatcher:1")
+        run = kb.get_run(conn, claimed.current_run_id)
+        events = kb.list_events(conn, claimed_id)
+        assert _kanban([verb, claimed_id, "batch hold", "--ids", ready_id,
+                        "--if-status", "todo", "--if-status", "ready"]) == 1
+        assert f"cannot {verb} {claimed_id} (status is now running)" in capsys.readouterr().err
+        assert kb.get_task(conn, claimed_id) == claimed
+        assert kb.get_run(conn, claimed.current_run_id) == run
+        assert kb.list_events(conn, claimed_id) == events
+        assert not kb.list_comments(conn, claimed_id)
+        assert kb.get_task(conn, ready_id).status == ("scheduled" if verb == "schedule" else "blocked")
+        assert len(kb.list_comments(conn, ready_id)) == 1
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule"])
+def test_park_if_status_does_not_replace_worker_run_guard(kanban_home, monkeypatch, verb):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="work", assignee="ops")
+        claimed = kb.claim_task(conn, tid, claimer="dispatcher:1")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id + 1))
+        assert _kanban([verb, tid, "stale", "--if-status", "running"]) == 1
+        assert kb.get_task(conn, tid) == claimed
+        assert not kb.list_comments(conn, tid)
+
+
+def test_block_if_status_covers_in_place_classification(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="hold", assignee="ops")
+        assert kb.block_task(conn, tid)
+        args = ["block", tid, "waiting", "--kind", "needs_input", "--if-status"]
+        assert _kanban([*args, "ready"]) == 1
+        assert kb.get_task(conn, tid).block_kind is None
+        assert not kb.list_comments(conn, tid)
+        assert _kanban([*args, "blocked", "--if-status", "ready"]) == 0
+        assert kb.get_task(conn, tid).block_kind == "needs_input"

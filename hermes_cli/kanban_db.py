@@ -3069,6 +3069,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    expected_statuses: list[str] | None = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3077,12 +3078,10 @@ def block_task(
     toward the loop breaker so a forever-flaky task escalates. True on any
     transition.
 
-    An already-``blocked`` card that the failure breaker parked UNTYPED
-    (``block_kind IS NULL``, no live run) is classified in place when *kind*
-    is supplied: ``block_kind``/``block_recurrences`` are set and a ``blocked``
-    audit event is appended, while status, failure evidence and the terminal
-    runs stay exactly as the breaker left them. A typed block, a card with a
-    live run, or a kind-less call on a blocked card are still refused.
+    A supplied *kind* can classify a breaker-parked card in place only
+    when it has no kind and no live run. This records the kind, recurrence
+    and a ``blocked`` event without changing status, failure evidence or runs.
+    ``expected_statuses`` restricts both transitions and classification.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3090,7 +3089,8 @@ def block_task(
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if cur_row is None:
+        # The IMMEDIATE transaction holds this status through either write, including classification.
+        if cur_row is None or (expected_statuses is not None and cur_row["status"] not in expected_statuses):
             return False
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the

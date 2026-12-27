@@ -100,11 +100,21 @@ async def test_lapsed_wait_wakes_an_idle_chat_and_survives_a_refused_wake(parked
     assert list_resumable_goals() == []
 
 
-@pytest.mark.parametrize("change", ["pause", "clear", "stop_waiting"])
-def test_a_goal_the_user_changed_is_not_resumed(parked, change):
+@pytest.mark.parametrize("change", ["pause", "clear", "stop_waiting", "resume", "replace"])
+def test_a_goal_the_user_changed_is_not_resumed(parked, change, monkeypatch):
     _expire()
     assert len(list_resumable_goals()) == 1
-    getattr(goals.GoalManager(session_id=SID), change)()
+    meta = goals._get_session_db().state_meta
+    snapshot = meta.list_prefix(goals._meta_key(""))
+    mgr = goals.GoalManager(session_id=SID)
+    if change == "replace":
+        mgr.set("a new objective")
+    else:
+        getattr(mgr, change)()
+    assert list_resumable_goals() == []
+
+    # Replay a scan that read the expired wait just before the change. The individual read is live.
+    monkeypatch.setattr(type(meta), "list_prefix", lambda self, prefix: snapshot)
     assert list_resumable_goals() == []
 
 

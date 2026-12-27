@@ -103,7 +103,9 @@ def list_resumable_goals() -> list[tuple[str, Any, str]]:
             if state.status != "active" or not state.parked() or state.waiting_until > time.time() and not state.waiting_on_delegations:
                 continue
             mgr = manager.GoalManager(session_id=entry.key[len(prefix):])
-            if not _open_session(db, mgr.session_id):
+            # The manager re-reads the row. A replaced or already resumed goal must
+            # not inherit a wake from the earlier scan, even if it is active too.
+            if mgr.state != state or not _open_session(db, mgr.session_id):
                 continue
             if not mgr.is_waiting(resuming=True, clear=False) and (prompt := mgr.next_continuation_prompt()):
                 out.append((mgr.session_id, mgr.state, prompt))

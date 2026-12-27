@@ -233,7 +233,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
 
     cron_runs = cron_subparsers.add_parser(
         "runs", aliases=["history"], help="Show durable execution attempts")
-    cron_runs.add_argument("job_id", nargs="?", help="Optional job ID filter")
+    cron_runs.add_argument("job_id", nargs="?", help="Filter by job ID or unique job name")
     cron_runs.add_argument("--limit", type=int, default=20, help="Rows to show (1-500)")
 
     # cron incidents — durable failure incidents (list/ack)

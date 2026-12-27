@@ -602,8 +602,10 @@ tools or streaming, so a healthy multi-hour job is never reclaimed mid-run, whil
 a worker deadlocked on a lock stops stamping and is released once the bound
 passes. Unknown attempts are audit records and are never automatically rerun.
 
-Inspect recent attempts with `hermes cron runs [job-id] --limit 20` (alias:
-`history`); each row shows the run's status and what happened to its message
+Inspect recent attempts with `hermes cron runs [job-id-or-name] --limit 20`
+(alias `history`). Exact IDs take precedence over case-insensitive names.
+Use the ID for duplicate names and for retained history after removing a job.
+Each row shows the run's status and what happened to its message
 (`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded; active attempts are never pruned. The
 ledger is included in quick backups.
 

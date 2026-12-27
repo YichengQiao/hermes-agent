@@ -22,6 +22,41 @@ def tmp_cron_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+class TestCronRuns:
+    def test_history_by_name_and_retained_id(self, tmp_cron_dir, monkeypatch, capsys):
+        from cron import executions
+        from cron.jobs import remove_job
+
+        monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_cron_dir / "cron" / "executions.db")
+        job = create_job(prompt="Check feed", name="Daily Review", schedule="every 1h")
+        run = executions.create_execution(job["id"], source="direct")
+        executions.finish_execution(run["id"], success=True)
+
+        assert cron_command(Namespace(cron_command="history", job_id="daily review")) == 0
+        assert run["id"] in capsys.readouterr().out
+
+        # A new job named after the old ID cannot hide that ID's retained history.
+        assert remove_job(job["id"])
+        create_job(prompt="Other", name=job["id"], schedule="every 1h")
+        assert cron_command(Namespace(cron_command="runs", job_id=job["id"])) == 0
+        assert run["id"] in capsys.readouterr().out
+
+    def test_empty_history_is_distinct_from_unknown_job(self, tmp_cron_dir, capsys):
+        job = create_job(prompt="Check feed", name="Unused", schedule="every 1h")
+        for ref in (job["id"], job["name"]):
+            assert cron_command(Namespace(cron_command="runs", job_id=ref)) == 0
+            assert "No cron execution attempts recorded" in capsys.readouterr().out
+
+        assert cron_command(Namespace(cron_command="runs", job_id="unknown-job")) == 1
+        assert "Job not found: unknown-job" in capsys.readouterr().out
+
+    def test_ambiguous_name_lists_matching_ids(self, tmp_cron_dir, capsys):
+        jobs = [create_job(prompt="Check feed", name=name, schedule="every 1h") for name in ("Feed", "feed")]
+        assert cron_command(Namespace(cron_command="runs", job_id="FEED")) == 1
+        output = capsys.readouterr().out
+        assert "ambiguous" in output and all(job["id"] in output for job in jobs)
+
+
 class TestCronCommandLifecycle:
 
     def test_edit_persists_user_owned_inference_pins(self, tmp_cron_dir, capsys):

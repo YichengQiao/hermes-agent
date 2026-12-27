@@ -381,14 +381,28 @@ def _delivery_outcome_label(outcome: Optional[str]) -> str:
     return color(label, label_color)
 
 
-def cron_runs(job_id: Optional[str] = None, limit: int = 20):
+def cron_runs(job_id: Optional[str] = None, limit: int = 20) -> int:
     """Show indexed durable cron execution history, with what became of each run's message."""
     from cron.delivery_outcome import reported_outcomes
     from cron.executions import list_executions
+    from cron.jobs import AmbiguousJobReference, resolve_job_ref
+
+    # An exact ledger ID wins even after removal, when another job might use it as a name.
     records = list_executions(job_id=job_id, limit=limit)
+    if job_id is not None and not records:
+        try:
+            job = resolve_job_ref(job_id)
+        except AmbiguousJobReference as exc:
+            print(color(str(exc), Colors.RED))
+            return 1
+        if job is None:
+            print(color(f"Job not found: {job_id}", Colors.RED))
+            return 1
+        if job["id"] != job_id:
+            records = list_executions(job_id=job["id"], limit=limit)
     if not records:
         print("No cron execution attempts recorded.")
-        return
+        return 0
     outcomes = reported_outcomes(records)
     for record in records:
         print(f"{record.get('id', '?')}  {record.get('status', '?'):<9}  "
@@ -397,6 +411,7 @@ def cron_runs(job_id: Optional[str] = None, limit: int = 20):
               f"{record.get('claimed_at', '?')}")
         if record.get("error"):
             print(f"    {record['error']}")
+    return 0
 
 
 _INCIDENT_STATE_COLORS = {"detected": Colors.RED, "alerted": Colors.YELLOW, "resolved": Colors.GREEN,
@@ -1071,7 +1086,7 @@ _CRON_SUBCOMMANDS = {
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "tick": lambda a: cron_tick(),
-    "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,
+    "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)),
     "incidents": lambda a: cron_incidents(a),
     "notepad": lambda a: cron_notepad(a),
     "create": lambda a: cron_create(a),

@@ -47,15 +47,37 @@ def replayable_completions(job_id, completions):
     return [eid for eid in completions or () if journal_path(job_id, eid).exists()]
 
 
-def pause_for_unknown(job_id, execution_id, reason):
+def _read_journal(journal, params) -> dict[str, Any] | None:
+    """Only a missing journal means a fresh fire. Unreadable evidence may cover an accepted run."""
+    try:
+        record = json.loads(journal.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise CronExecutionUnknown('cron admission journal unreadable') from exc
+    if not isinstance(record, dict) or not isinstance(record.get('params'), dict):
+        raise CronExecutionUnknown('invalid cron admission journal')
+    if record['params'] != params:
+        raise CronExecutionUnknown('cron admission identity conflict')
+    return record
+
+
+def pause_for_unknown(job_id, execution_id, reason, *, extra_prompt=None):
     """The firer pauses the job for this fire's unverified admission and records that exact pause
     on the fire's journal, so the receipt that later proves the run terminal can lift it."""
     from cron.jobs import pause_job
     from utils import atomic_json_write
     paused = pause_job(job_id, reason=reason)
+    if not paused:
+        return
     journal = journal_path(job_id, execution_id)
-    if paused and journal.exists():
-        record = json.loads(journal.read_text(encoding='utf-8-sig'))
+    params = {'job_id': job_id, 'request_id': execution_id, 'extra_prompt': extra_prompt}
+    try:
+        record = _read_journal(journal, params)
+    except CronExecutionUnknown:
+        # The pause already holds. Leave the evidence untouched and let the firer give up its running row.
+        return
+    if record is not None:
         record['pause_recorded'] = _pause_identity(paused)
         atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
 
@@ -95,12 +117,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
               'extra_prompt': extra_prompt}
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
-    record: dict[str, Any] = {'params': params, 'receipt': None}
-    if journal.exists():
-        record = json.loads(journal.read_text(encoding='utf-8-sig'))
-        if record['params'] != params:
-            raise CronExecutionUnknown('cron admission identity conflict')
-    attempted = journal.exists()
+    existing = _read_journal(journal, params)
+    attempted = existing is not None
+    record: dict[str, Any] = existing if existing is not None else {'params': params, 'receipt': None}
     owner = owner_for_home(get_hermes_home())
 
     def write_journal():

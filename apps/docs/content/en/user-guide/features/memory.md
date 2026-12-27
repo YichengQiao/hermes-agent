@@ -533,6 +533,12 @@ and tools not listed here remain denied. Keep the list narrow and prefer tools
 that stage a proposal for human review rather than applying external or
 destructive changes directly. The default is an empty list.
 
+For a memory provider's own tool, the review must include memory and use the
+parent's model. Only the named tool call goes to the provider. The review
+doesn't start automatic recall or sync its conversation to the provider.
+Skill-only reviews and reviews routed to a different model omit that tool
+from their allowed list.
+
 ### Local models: reviews wait for an idle GPU (`defer`)
 
 On a cloud provider the review finishes in seconds and runs alongside

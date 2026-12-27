@@ -108,6 +108,48 @@ def homes(tmp_path):
     return alpha, beta
 
 
+@pytest.mark.parametrize("dispatch", [_sequential, _concurrent])
+def test_review_can_call_only_configured_parent_memory_tools(homes, monkeypatch, dispatch):
+    from agent import background_review as bg
+
+    home, _ = homes
+    parent = _agent(home, "room")
+    parent._memory_provider_tool_names = {_TOOL}
+    parent.tools = [{"type": "function", "function": schema}
+                    for schema in parent._memory_manager.get_all_tool_schemas()]
+    fork = SimpleNamespace(session_id="s", quiet_mode=True, _memory_manager=None,
+                           _memory_enabled=True, _user_profile_enabled=False,
+                           _should_emit_quiet_tool_messages=lambda: False, _context_engine_tool_names=set())
+    bg._inherit_parent_tool_surface(fork, parent)
+    monkeypatch.setattr(bg, "build_cache_parity_fork", lambda *a, **kw: (fork, {}, routed))
+    monkeypatch.setattr(bg, "_record_review_usage_to_parent", lambda *a, **kw: None)
+
+    def review(*, user_message, **kwargs):
+        assert fork._memory_manager is None
+        assert fork.tools == parent.tools
+        assert (_TOOL in user_message) == allowed
+        if allowed:
+            assert json.loads(dispatch(fork, "save this")) == {"ok": True}
+        else:
+            assert resolve_invoke_tool_executor(fork, _TOOL) is None
+
+    fork.run_conversation = review
+    with _Scope(home):
+        # Only a memory review using the inherited schema can borrow the handler.
+        for extras, review_memory, routed, allowed in (
+            ([], True, False, False),
+            ([_TOOL], True, False, True),
+            ([_TOOL], False, False, False),
+            ([_TOOL], True, True, False),
+        ):
+            bg._run_review_fork(parent, [], "Review", {"extra_tools": extras}, None,
+                                bg._ReviewForkState(), review_memory=review_memory, explicit=True)
+            assert resolve_invoke_tool_executor(fork, _TOOL) is None
+
+    assert _ProcessWideProvider.stores == {str(home): ["save this"]}
+    assert [call["caller_gsk"] for call in _ProcessWideProvider.calls] == ["room"]
+
+
 def test_interleaved_turns_of_two_profiles_write_to_their_own_stores(homes):
     alpha_home, beta_home = homes
     alpha = _agent(alpha_home, "agent:alpha:api_server:dm:1")

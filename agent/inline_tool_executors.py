@@ -462,25 +462,31 @@ def resolve_invoke_tool_executor(agent, function_name: str) -> Optional[InlineTo
     """
     if function_name in INVOKE_TOOL_PRE_MEMORY_MANAGER_NAMES:
         return INLINE_TOOL_EXECUTORS[function_name]
-    if is_memory_provider_tool(agent, function_name):
-        return lambda agent, args, ctx: agent._memory_manager.handle_tool_call(
-            function_name, args,
-            caller_gsk=(getattr(agent, "_gateway_session_key", "") or ""),
-        )
+    if (handler := resolve_memory_provider_tool(agent, function_name)) is not None:
+        return lambda agent, args, ctx: handler(args)
     if function_name == "message_agent":
         return None
     return INLINE_TOOL_EXECUTORS.get(function_name)
 
 
-def is_memory_provider_tool(agent, function_name: str) -> bool:
-    """``function_name`` is served by the agent's memory provider (both paths, before the registry)."""
-    memory_manager = getattr(agent, "_memory_manager", None)
-    if not memory_manager:
-        return False
+def resolve_memory_provider_tool(agent, function_name: str) -> Optional[Callable[[dict], Any]]:
+    """Resolve one provider-owned tool for either execution path, without running it."""
+    review_tools = getattr(agent, "_review_memory_tools", None)
+    if isinstance(review_tools, dict):
+        return review_tools.get(function_name)
+    manager = getattr(agent, "_memory_manager", None)
     claimed = getattr(agent, "_memory_provider_tool_names", None)
-    if isinstance(claimed, (set, frozenset)):
-        return function_name in claimed and memory_manager.has_tool(function_name)
-    return memory_manager.has_tool(function_name)
+    if isinstance(claimed, (set, frozenset)) and function_name not in claimed:
+        return None
+    if not manager or not manager.has_tool(function_name):
+        return None
+    caller_gsk = getattr(agent, "_gateway_session_key", "") or ""
+    return lambda args: manager.handle_tool_call(function_name, args, caller_gsk=caller_gsk)
+
+
+def is_memory_provider_tool(agent, function_name: str) -> bool:
+    """The validator and the dispatchers must agree on provider ownership."""
+    return resolve_memory_provider_tool(agent, function_name) is not None
 
 
 def is_context_engine_tool(agent, function_name: str) -> bool:

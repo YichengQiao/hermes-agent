@@ -1457,6 +1457,30 @@ def _review_user_message(review_agent: Any, text: str, media: Optional[list[tupl
     return [{"type": "text", "text": f"{text}{media.hints}"}, *media.parts]
 
 
+def _resolve_review_memory_tools(
+    parent: Any, fork: Any, whitelist: set, extras: set, *, review_memory: bool, routed: bool,
+) -> dict[str, Callable]:
+    """Borrow only explicit tool calls. Giving the fork a manager would also sync the review prompt."""
+    claimed = getattr(parent, "_memory_provider_tool_names", None)
+    if not extras or not isinstance(claimed, (set, frozenset)):
+        return {}
+    from agent.inline_tool_executors import resolve_memory_provider_tool
+
+    handlers = {}
+    for name in extras & claimed:
+        # Routed reviews build their own schema, so a matching name need not be the parent's tool.
+        if review_memory and not routed and name in fork.valid_tool_names:
+            handler = resolve_memory_provider_tool(parent, name)
+            if handler is not None:
+                handlers[name] = handler
+                continue
+        extras.discard(name)
+        whitelist.discard(name)
+        if review_memory:
+            logger.warning("Background review cannot use %s without the parent memory tool and its schema", name)
+    return handlers
+
+
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
@@ -1487,6 +1511,9 @@ def _run_review_fork(
     if skip_skills:  # dispatch-side only: the advertised tools[] (and prompt cache) are unchanged
         review_whitelist.discard("skill_manage")
         configured_extra_tools.discard("skill_manage")
+    review_tools = _resolve_review_memory_tools(
+        agent, st.review_agent, review_whitelist, configured_extra_tools, review_memory=review_memory, routed=_routed,
+    )
     extra_list = ", ".join(sorted(configured_extra_tools))
     # The dispatcher formats {tool_name} later. Configured names must remain literal
     # or a stray brace can raise during denial and the caller will fail open.
@@ -1512,6 +1539,7 @@ def _run_review_fork(
         from tools.skill_manager_guards import _reset_background_review_read_marks
 
         _reset_background_review_read_marks()
+    st.review_agent._review_memory_tools = review_tools
     try:
         if review_run is None or review_run.begin_request(st.review_agent):
             # Routed -> digest (cache cold anyway); same model -> full snapshot (warm cache reads).
@@ -1526,6 +1554,7 @@ def _run_review_fork(
             if review_run is not None and isinstance(result, dict) and result.get("completed"):
                 review_run.examined = True
     finally:
+        review_tools.clear()
         clear_thread_tool_whitelist()
         # Attribute usage to the PARENT session. Snapshot BEFORE unregister/close so counters
         # survive teardown, and in this finally so a fork that consumed tokens then raised is

@@ -34,6 +34,20 @@ const PROMISE_RE = new RegExp(
   'i'
 )
 
+// Match the entire German hand-off. "Ich schaue" alone could lead into "aus dem Fenster";
+// "Ich schaue nach. Es regnet." already gave the answer.
+const GERMAN_PROMISE = new RegExp(
+  String.raw`^(?:(?:ja|doch|klar|okay|ok|gerne?|alles klar)[,.!]? )?(?:` +
+    [
+      String.raw`ich (?:schaue?|gucke?|sehe?) (?:das )?(?:(?:mal|kurz|gleich|schnell|eben) ){0,2}nach`,
+      String.raw`ich (?:prüfe?|checke?) (?:das|es)(?: (?:kurz|gleich|schnell|mal|eben))?`,
+      String.raw`ich kümmere mich (?:gleich )?darum`,
+      String.raw`(?:(?:einen (?:moment|augenblick)|(?:eine )?sekunde)(?: bitte)?|moment bitte)`
+    ].join('|') +
+    String.raw`) ?[.!…]*$`,
+  'i'
+)
+
 /** A question back ("One second, did you mean Portland?") asks the user, and a promise followed by
  *  its own answer ("Let me check: seven times eight is fifty-six.") kept it: neither waits on Hermes. */
 const NOT_WAITING_RE = /\?|:\s*\S/
@@ -45,5 +59,5 @@ export function promisesWork(reply: string): boolean {
     return false
   }
 
-  return PROMISE_RE.test(text)
+  return PROMISE_RE.test(text) || GERMAN_PROMISE.test(text.normalize())
 }

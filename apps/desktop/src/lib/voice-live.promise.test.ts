@@ -92,6 +92,25 @@ async function smallTalkThenRequest(call: Awaited<ReturnType<typeof connected>>)
 }
 
 describe('GPT-Live: a promised hand-off it never opens', () => {
+  it('recovers a German promise in fragments and joins a late hand-off to the same request', async () => {
+    vi.useFakeTimers()
+    const call = await connected()
+    const question = 'Wie ist das Wetter in Köln?'
+
+    call.userSays(question)
+    await vi.advanceTimersByTimeAsync(1_700)
+    call.voiceSays('Doch, ich schau ')
+    call.voiceSays('kurz nach.')
+    await vi.advanceTimersByTimeAsync(3_100)
+    expect(call.delegations.map(turn => turn.prompt)).toEqual([question])
+
+    call.delegates('late')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(call.delegations).toHaveLength(1)
+    call.session.speak(call.delegations[0].id, 'Es regnet.')
+    expect(call.sent.at(-1)).toMatchObject({ content: 'Es regnet.', delegation_id: 'late' })
+  })
+
   it('hands the request to Hermes once, and its result is spoken as the session’s own', async () => {
     vi.useFakeTimers()
     const call = await connected()
@@ -275,6 +294,16 @@ describe('GPT-Live: a promised hand-off it never opens', () => {
 
 // Replies GPT-Live gave (or plausibly gives) on live takes: hand-off lines vs its own answers.
 const PROMISES = [
+  'Ich schaue nach.',
+  'Okay, ich schaue nach.',
+  'Ich schaue kurz nach.',
+  'Ich gucke mal nach.',
+  'Ich prüfe das kurz.',
+  'Ich ku\u0308mmere mich darum.',
+  'Einen Moment bitte.',
+  'Moment bitte!',
+  'Eine Sekunde …',
+  'Einen Augenblick.',
   "Sure, I'll check that.",
   'Sure, checking this.',
   'Checking the weather at Mount Fuji now.',
@@ -306,6 +335,14 @@ const PROMISES = [
 ]
 
 const ANSWERS = [
+  'Ich schau mal aus dem Fenster.',
+  'Ich schaue nach Berlin.',
+  'Ich kann das kurz prüfen.',
+  'Ich schaue nach. In Köln regnet es.',
+  'Ich prüfe das kurz: Es sind 14 Grad.',
+  'Einen Moment, war das richtig?',
+  'Einen Moment später war es vorbei.',
+  '„Ich schaue nach“ ist ein Beispielsatz.',
   'Mount Fuji.',
   "That's Mount Fuji, at about 3,776 meters.",
   "I'm doing well, thanks for asking. How about you?",
@@ -358,8 +395,8 @@ const REVIEW_ANSWERS = [
   'Let me check, is that the one in Oregon?'
 ]
 
-// Promises in another language are not recognised (the rule is English-only): no recovery, as before.
-const UNRECOGNISED = ['Claro, lo reviso ahora.', 'Je vais vérifier ça.', 'Okay, ich schaue nach.']
+// Other languages still need their own hand-off patterns.
+const UNRECOGNISED = ['Claro, lo reviso ahora.', 'Je vais vérifier ça.']
 
 describe('promisesWork', () => {
   it.each([...REVIEW_ANSWERS, ...UNRECOGNISED])('reads %j as not waiting on Hermes', reply => {

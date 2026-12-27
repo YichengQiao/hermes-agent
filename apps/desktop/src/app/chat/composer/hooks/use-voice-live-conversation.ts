@@ -19,7 +19,12 @@ import { ProgressCadence, VoiceFloor } from '@/lib/voice-live-floor'
 import { replyHandOff, replySentences, SpokenLedger, unheardAnswerContext } from '@/lib/voice-live-reply'
 import { voiceFinishedNote, voiceProgressNote, type VoiceTurnProgress } from '@/lib/voice-progress'
 import { capSpokenReply, cutReplyClosing } from '@/lib/voice-reply-length'
-import { isVoiceStatusQuestion, isVoiceStopCommand, withoutStatusQuestions } from '@/lib/voice-stop-word'
+import {
+  isVoiceStatusQuestion,
+  isVoiceStopCommand,
+  isVoiceTaskCancel,
+  withoutStatusQuestions
+} from '@/lib/voice-stop-word'
 import type { BusyInputMode } from '@/store/busy-input-mode'
 import { notify, notifyError } from '@/store/notifications'
 import type { VoicePrompts } from '@/store/voice-prompts'
@@ -806,15 +811,51 @@ export function useVoiceLiveConversation({
       taskOpen: () => delegationRef.current !== null
     }
 
+    const cancelVoiceRequests = (context: LiveTranscriptFragment[]) => {
+      delegationGenRef.current += 1
+      cancelEpochRef.current += 1
+      // "Cancel that" is taken: it never opens the next request.
+      delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
+      cancelRunning()
+      cancelWaiting()
+      setDelegation(null)
+      forgetUnsaid()
+      progressNoteRef.current = null
+      sentNoteRef.current = null
+      resultFlowingRef.current = false
+      refreshStatus()
+    }
+
     /** Words the voice did not hand off (GPT-Live keeps a correction to the task in its own
      *  transcript): never ones that answered the card, and they concern the task only while it is
      *  open, or when they broke into its result. */
-    const asideForTask = async (utterance: number, request: string, epoch: number) => {
+    const asideForTask = async (
+      delegationId: string,
+      context: LiveTranscriptFragment[],
+      utterance: number,
+      request: string,
+      epoch: number
+    ) => {
       const answeredCard = askedCard.claim(utterance, request)
       const answered = answeredCard && (await answeredCard)
 
       // Judged after an await: an ended or cancelled call's aside concerns nothing (ignored).
-      return stillOwns(session, undefined, epoch) && !answered && corrections.concernsTask(request, asideView)
+      if (!stillOwns(session, undefined, epoch) || answered) {
+        return false
+      }
+
+      // GPT-Live can leave a spoken cancel as an aside. A configured hang-up still belongs
+      // to the stop timer, and a spoken answer to a pending card takes precedence above.
+      if (isVoiceTaskCancel(request) && !isVoiceStopCommand(request)) {
+        // The task the aside was spoken over may have been replaced during the card check.
+        if (delegationRef.current === delegationId) {
+          cancelVoiceRequests(context)
+        }
+
+        return false
+      }
+
+      return corrections.concernsTask(request, asideView)
     }
 
     /** Settle the words' claim on the card the turn is blocked on: true when they answered it (taken
@@ -1012,7 +1053,7 @@ export function useVoiceLiveConversation({
           options?.action === 'aside'
             ? // Judged whole: "Use Rome. How's it going?" is a change even though "Use Rome." alone is
               // too short to read as one; Hermes still gets only the change (heardPrompt).
-              !(await asideForTask(utterance, options.request ?? '', epoch))
+              !(await asideForTask(delegationId, context, utterance, options.request ?? '', epoch))
             : notForHermes(heardPrompt, options?.action)
 
         // The aside judgement may have awaited: a call that ended meanwhile takes nothing more.
@@ -1026,23 +1067,13 @@ export function useVoiceLiveConversation({
           return
         }
 
-        const generation = ++delegationGenRef.current
-
         if (options?.action === 'cancel') {
-          cancelEpochRef.current += 1
-          // "Cancel that" is taken: it never opens the next request.
-          delegatedThroughRef.current = delegationPrompt(context, delegatedThroughRef.current).through
-          cancelRunning()
-          cancelWaiting()
-          setDelegation(null)
-          forgetUnsaid()
-          progressNoteRef.current = null
-          sentNoteRef.current = null
-          resultFlowingRef.current = false
-          refreshStatus()
+          cancelVoiceRequests(context)
 
           return
         }
+
+        const generation = ++delegationGenRef.current
 
         // What the user just said became a Hermes request: its prompt row shows it.
         spokenLines.delegated()

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { interceptsTypedVoiceStop, isVoiceStatusQuestion, isVoiceStopCommand } from './voice-stop-word'
+import {
+  interceptsTypedVoiceStop,
+  isVoiceStatusQuestion,
+  isVoiceStopCommand,
+  isVoiceTaskCancel,
+  withoutStatusQuestions
+} from './voice-stop-word'
 
 describe('isVoiceStopCommand', () => {
   it('matches bare stop commands', () => {
@@ -109,10 +115,31 @@ describe('interceptsTypedVoiceStop', () => {
   })
 })
 
+describe('isVoiceTaskCancel', () => {
+  it('cancels only a whole task command and keeps the call open', () => {
+    for (const words of ['Stopp!', 'Hermes, abbrechen.', 'Lass es.', 'Ho\u0308r auf!', 'Vergiss es.', 'Nicht mehr.']) {
+      expect(isVoiceTaskCancel(words)).toBe(true)
+      expect(isVoiceStopCommand(words)).toBe(false)
+    }
+
+    expect(isVoiceTaskCancel('Bitte den Download abbrechen.')).toBe(false)
+    expect(isVoiceTaskCancel('Stopp die Musik.')).toBe(false)
+  })
+})
+
 describe('isVoiceStatusQuestion', () => {
+  it('keeps a correction alongside a German progress question', () => {
+    expect(withoutStatusQuestions('Nimm Köln. Wie weit bist du?')).toBe('Nimm Köln.')
+  })
+
   it('matches a whole-utterance question about how the task is going', () => {
     for (const phrase of [
       'How far along are you?',
+      'Wie weit bist du?',
+      'Und, bist du schon fertig?',
+      'Wie lange dauert das noch?',
+      'Läuft das noch?',
+      'Was macht die Aufgabe?',
       'How far on are you',
       'How far are you',
       "how's it going?",
@@ -131,6 +158,9 @@ describe('isVoiceStatusQuestion', () => {
   it('does not match a request or a question about something else', () => {
     for (const phrase of [
       'How far is it to Muir Woods?',
+      'Was macht das Wetter?',
+      'Wie weit bist du von Berlin entfernt?',
+      'Bist du fertig? Dann schick es mir.',
       'How is the weather going to be on Sunday?',
       'Are you done with the hike plan? Then email it to Sam.',
       'Any update on the Warriors game?',

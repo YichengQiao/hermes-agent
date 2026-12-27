@@ -128,7 +128,7 @@ export function isVoiceStopCommand(
   return false
 }
 
-// Said while a task runs, these stop the TASK (the chat goes on). English only, like the defaults.
+// Said while a task runs, these stop the TASK (the chat goes on).
 const TASK_CANCEL_PHRASES: readonly string[] = [
   'cancel that',
   'cancel it',
@@ -141,7 +141,13 @@ const TASK_CANCEL_PHRASES: readonly string[] = [
   'forget that',
   'scrap that',
   'abort',
-  'abort that'
+  'abort that',
+  'stopp',
+  'abbrechen',
+  'lass es',
+  'hör auf',
+  'vergiss es',
+  'nicht mehr'
 ].map(normalize)
 
 /** True when an utterance said mid-task means "stop the task": a stop command or a cancel phrase. */
@@ -156,8 +162,7 @@ export function isVoiceTaskCancel(transcript: string): boolean {
 }
 
 // Said while a task runs, these ask how it is going: the voice answers them from the task's state,
-// they never become work. Whole utterance only (after normalize: "how's" is "how s"), English only,
-// like the cancel phrases.
+// they never become work. Whole utterance only (after normalize: "how's" is "how s").
 const STATUS_QUESTIONS: readonly string[] = [
   'how far(?: along| on| in)? (?:are you|are we|is it|have you got)(?: with (?:it|that|this))?',
   'how (?:s|is) (?:it|that|this) (?:going|coming|coming along)',
@@ -168,7 +173,9 @@ const STATUS_QUESTIONS: readonly string[] = [
   '(?:are you )?still (?:working|on it|working on it)',
   'how much longer',
   'what s taking so long',
-  'where are you (?:at|with (?:it|that))'
+  'where are you (?:at|with (?:it|that))',
+  '(?:und )?(?:wie weit bist du|bist du (?:schon )?fertig|wie lange dauert das noch|läuft das noch)',
+  'was macht (?:die aufgabe|der auftrag|der fortschritt)'
 ]
 
 const STATUS_QUESTION = new RegExp(

@@ -1147,12 +1147,12 @@ describe('Live voice while Hermes works', () => {
     hook.rerender({ busy: true })
 
     // GPT-Live opens a delegation for the status question too (hl3, hl7).
-    const asksStatus = () =>
+    const asksStatus = (text = 'How far along are you?') =>
       act(() => {
         handlers.onDelegation('d2', [
           request,
           { endMs: 2, speaker: 'assistant', startMs: 1, text: "Sure, I'll check the forecast and the trails." },
-          { endMs: 3, speaker: 'user', startMs: 2, text: 'How far along are you?' }
+          { endMs: 3, speaker: 'user', startMs: 2, text }
         ])
       })
 
@@ -1197,11 +1197,29 @@ describe('Live voice while Hermes works', () => {
     ])
   })
 
-  it('a status question while Hermes works neither interrupts the task nor starts another', async () => {
+  it('a German cancel aside stops only the active task, never a replacement', async () => {
+    const { onInterrupt, onSubmit, wait } = await hikePlan()
+    const handlers = transport.handlers.at(-1)!
+    const cancel = { action: 'aside' as const, request: 'Abbrechen!', utterance: 2 }
+    const context = [{ endMs: 3, speaker: 'user' as const, startMs: 2, text: cancel.request }]
+
+    await wait(3_000)
+    await act(async () => {
+      await handlers.onDelegation('old', context, cancel)
+    })
+    expect(onInterrupt).not.toHaveBeenCalled()
+    await act(async () => {
+      await handlers.onDelegation('d1', context, cancel)
+    })
+    expect(onInterrupt).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['How far along are you?', 'Wie weit bist du?'])('%s neither interrupts the task nor starts another', async text => {
     const { asksStatus, hook, onInterrupt, onSubmit, session, turn, wait } = await hikePlan()
 
     await wait(5_000)
-    asksStatus()
+    asksStatus(text)
     await wait(1_000)
     expect(onInterrupt).not.toHaveBeenCalled()
     expect(onSubmit).toHaveBeenCalledTimes(1)

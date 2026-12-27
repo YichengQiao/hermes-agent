@@ -40,7 +40,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Any, Dict, NamedTuple
 from uuid import uuid4
 
@@ -314,8 +314,6 @@ _ARCHIVE_MANIFEST_RE = re.compile(r"^cache/pruned/manifest-[0-9a-f]{16}\.txt$")
 def _expand_archive_manifests(home, refs: set) -> set | None:
     """Include every archive named by a referenced compaction manifest, so a capped list still
     keeps its older files alive. Return None rather than sweep with partial references."""
-    from pathlib import Path
-
     expanded = set(refs)
     for ref in list(refs):
         if not isinstance(ref, str) or not _ARCHIVE_MANIFEST_RE.match(ref):
@@ -324,7 +322,7 @@ def _expand_archive_manifests(home, refs: set) -> set | None:
             path = Path(home) / ref
             if not path.is_file() or path.stat().st_size > _ARCHIVE_MANIFEST_MAX_BYTES:
                 return None
-            payload = path.read_text(encoding="utf-8")
+            payload = path.read_text(encoding="utf-8-sig")
             # A contended replace can fall back to an in-place write. Never trust a partial index.
             if path.name != _manifest_name(payload.encode("utf-8")):
                 return None
@@ -333,6 +331,21 @@ def _expand_archive_manifests(home, refs: set) -> set | None:
         except (OSError, UnicodeDecodeError):
             return None
     return expanded
+
+
+def retired_archive_names(archive_dir, name: str, referenced: set[str]) -> list[str] | None:
+    """Unlink a retired manifest last so a failed read or unlink can retry from the same candidate."""
+    if name in referenced:
+        return []
+    ref = f"cache/{archive_dir.name}/{name}"
+    if not _ARCHIVE_MANIFEST_RE.fullmatch(ref):
+        return [name]
+    refs = _expand_archive_manifests(archive_dir.parent.parent, {ref})
+    if refs is None:
+        return None
+    prefix = PRUNED_SUBDIR + "/"
+    members = [r[len(prefix):] for r in refs - {ref} if r.startswith(prefix)]
+    return [member for member in members if member not in referenced] + [name]
 
 
 def expired_archive_fields(path: str) -> dict:

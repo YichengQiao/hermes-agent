@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from hermes_cli.context_switch_guard import merge_preflight_compression_warning
 from hermes_cli.model_switch import ModelSwitchResult
 
@@ -206,6 +208,23 @@ def test_custom_provider_context_avoids_false_shrink_warning(monkeypatch):
     assert "shrinks" in result3.warning_message
     # Must not honor the unused 1M custom override when no providers were passed.
     assert "1,048,576" not in result3.warning_message
+
+
+@pytest.mark.parametrize("words, warn", [(1, False), (9_500, True)])
+def test_short_tool_history_warns_by_request_size(monkeypatch, words, warn):
+    monkeypatch.setattr("hermes_cli.context_switch_guard.resolve_display_context_length", lambda *a, **k: 80_000)
+    agent = SimpleNamespace(context_compressor=_compressor(monkeypatch))
+    calls = [{"id": f"read_{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+             for i in range(6)]
+    messages = [
+        {"role": "user", "content": "Compare the files."},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *({"role": "tool", "tool_call_id": call["id"], "content": "word " * words} for call in calls),
+        {"role": "assistant", "content": "Done."},
+    ]
+    result = _result()
+    merge_preflight_compression_warning(result, agent=agent, messages=messages)
+    assert ("preflight compression" in (result.warning_message or "")) is warn
 
 
 def test_lifetime_prompt_counter_is_not_a_size_estimate():

@@ -34,7 +34,7 @@ from hermes_constants import OPENROUTER_MODELS_URL, openrouter_variant_base
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, unpriced_replay_fields, without_persistence_fields
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
 from agent.model_metadata_token_memo import (  # _MSG_TOKENS_CACHE: tests and benches read it here
-    _MSG_TOKENS_CACHE, MemoPins, identity_token_weights, lookup_identity_tokens, lookup_message_tokens, message_fingerprint, remember_identity_tokens,
+    _MSG_TOKENS_CACHE, MemoPins, identity_token_weights, lookup_identity_tokens, lookup_message_tokens, message_fingerprint,
     remember_message_tokens,
 )
 from agent.media_input import AUDIO_PART_TYPES, audio_context_tokens
@@ -2365,14 +2365,11 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int, scope: tuple[str,
         text, images = _compute()
         return text + images * image_cost + replay
     if cached is not None:
-        remember_identity_tokens(scope, stripped, cached[1], cached[2], key)
         return cached[1] + cached[2] * image_cost + replay
     text, images = _compute()
     pins = MemoPins()
     message_fingerprint(stripped, pins)
-    remember_message_tokens(key, (pins, text, images))
-    if lookup_message_tokens(key) is not None:  # refused (over budget) rows stay unmemoized
-        remember_identity_tokens(scope, stripped, text, images, key)
+    remember_message_tokens(key, (pins, text, images), message=stripped)
     return text + images * image_cost + replay
 
 

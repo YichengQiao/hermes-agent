@@ -60,7 +60,7 @@ def _current_owner() -> Any:
 class MemoPins(list):
     """An entry's pinned strings, stamped with the clock time of the entry's last lookup."""
 
-    __slots__ = ("owner_id", "touched")
+    __slots__ = ("identity_key", "owner_id", "touched")
 
 
 # Exact ordered fingerprints: immutable strings compare by value so rebuilding the same
@@ -130,7 +130,17 @@ def _entry_bytes(entry: tuple[list, int, int]) -> int:
     return sum(map(sys.getsizeof, pins)) + _LEAF_OVERHEAD_BYTES * len(pins)
 
 
-def remember_message_tokens(key: Any, entry: tuple[MemoPins, int, int]) -> None:
+def _release_entry(key: Any, entry: tuple[MemoPins, int, int]) -> None:
+    """Remove only this fingerprint's snapshot. Two rows can share a content object."""
+    global _retained_bytes
+    _retained_bytes -= _entry_bytes(entry)
+    identity = entry[0].identity_key
+    snapshot = _IDENTITY_CACHE.get(identity)
+    if snapshot is not None and snapshot[4] == key:
+        del _IDENTITY_CACHE[identity]
+
+
+def remember_message_tokens(key: Any, entry: tuple[MemoPins, int, int], *, message: Any = None) -> None:
     """Insert ``entry`` as most recent, then evict least-recently-used entries past either bound, stopping at
     the first one looked up inside the active window (everything after it is more recent)."""
     global _retained_bytes
@@ -150,18 +160,19 @@ def remember_message_tokens(key: Any, entry: tuple[MemoPins, int, int]) -> None:
             return  # agent retired while this estimate was in flight; never pin stale strings
         if not cache:  # an emptied memo (tests clear it) restarts the count
             _retained_bytes = 0
+            _IDENTITY_CACHE.clear()
         previous = cache.pop(key, None)
         if previous is not None:
-            _retained_bytes -= _entry_bytes(previous)
+            _release_entry(key, previous)
+        # Index only the strings admitted to the memo. An equal fingerprint hit
+        # can carry a freshly rebuilt prompt whose bytes the memo never charged.
+        entry[0].identity_key = _index_identity(key, message, entry[1], entry[2])
         cache[key] = entry
         _retained_bytes += size
         while len(cache) > 1 and (len(cache) > _MSG_TOKENS_CACHE_MAX or _retained_bytes > _MSG_TOKENS_CACHE_MAX_BYTES):
             if next(iter(cache.values()))[0].touched >= idle_before:
                 break
-            evicted_key, evicted = cache.popitem(last=False)
-            _retained_bytes -= _entry_bytes(evicted)
-            for ikey in [k for k, e in list(_IDENTITY_CACHE.items()) if e[4] == evicted_key]:
-                del _IDENTITY_CACHE[ikey]
+            _release_entry(*cache.popitem(last=False))
 
 
 def retained_bytes() -> int:
@@ -192,7 +203,6 @@ def forget_message_token_memo(messages: Any, *, keep: Any = None, owner: Any = N
 
     Eviction never changes an estimate: a later lookup recomputes the same value.
     """
-    global _retained_bytes
     owned = _long_strings(messages)
     if owned and keep is not None:
         owned -= _long_strings(keep)
@@ -213,11 +223,7 @@ def forget_message_token_memo(messages: Any, *, keep: Any = None, owner: Any = N
                  or (owned and (pins.owner_id is None or (active_id is not None and pins.owner_id == active_id))
                      and any(pin in owned for pin in pins))]
         for key in stale:
-            _retained_bytes -= _entry_bytes(_MSG_TOKENS_CACHE.pop(key))
-        if owned:
-            for key in [k for k, e in list(_IDENTITY_CACHE.items())
-                        if any(type(v) is str and v in owned for v in e[1])]:
-                del _IDENTITY_CACHE[key]
+            _release_entry(key, _MSG_TOKENS_CACHE.pop(key))
     return len(stale)
 
 
@@ -269,16 +275,19 @@ def lookup_identity_tokens(scope: Any, msg: Any) -> tuple[int, int] | None:
     return entry[2], entry[3]
 
 
-def remember_identity_tokens(scope: Any, msg: Any, text: int, images: int, fingerprint_key: Any = None) -> None:
-    key = _identity_key(scope, msg)
+def _index_identity(fingerprint_key: Any, msg: Any, text: int, images: int) -> Any:
+    """Index a newly inserted scalar row under the fingerprint memo's lock."""
+    if msg is None:
+        return None
+    key = _identity_key(fingerprint_key[0], msg)
     if key is None:
-        return
-    with _lock:
-        _IDENTITY_CACHE[key] = (tuple(msg.keys()), tuple(msg.values()), text, images, fingerprint_key,
-                                any(type(v) not in (str, type(None)) for v in msg.values()))
-        _IDENTITY_CACHE.move_to_end(key)
-        while len(_IDENTITY_CACHE) > _MSG_TOKENS_CACHE_MAX:
-            _IDENTITY_CACHE.popitem(last=False)
+        return None
+    _IDENTITY_CACHE[key] = (tuple(msg.keys()), tuple(msg.values()), text, images, fingerprint_key,
+                            any(type(v) not in (str, type(None)) for v in msg.values()))
+    _IDENTITY_CACHE.move_to_end(key)
+    while len(_IDENTITY_CACHE) > _MSG_TOKENS_CACHE_MAX:
+        _IDENTITY_CACHE.popitem(last=False)
+    return key
 
 
 def identity_token_weights(scope: Any, messages: list, image_cost: int) -> list:
@@ -286,8 +295,8 @@ def identity_token_weights(scope: Any, messages: list, image_cost: int) -> list:
 
     The per-row lookup paid a lock, a move_to_end and two function calls per message
     per request; at 2,000 messages that was most of the remaining walk. Eviction is
-    insertion-ordered here: an evicted row simply re-remembers on its next
-    fingerprint hit, so no recency bookkeeping is needed on the hit path."""
+    insertion-ordered here: a displaced row falls back to its exact fingerprint
+    without pinning another copy of the same strings."""
     weights: list = [None] * len(messages)
     with _lock:
         cache = _IDENTITY_CACHE

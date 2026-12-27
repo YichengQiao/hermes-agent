@@ -13,7 +13,11 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 
 def _pinned_ids() -> set[int]:
-    return {id(pin) for pins, _text, _images in _MSG_TOKENS_CACHE.values() for pin in pins}
+    from agent.model_metadata_token_memo import _IDENTITY_CACHE
+
+    pinned = {id(pin) for pins, _text, _images in _MSG_TOKENS_CACHE.values() for pin in pins}
+    # A request-only prompt must leave both the fingerprint and the fast path.
+    return pinned | {id(value) for row in _IDENTITY_CACHE.values() for value in row[1]}
 
 
 def _closing_agent(messages: list) -> AIAgent:

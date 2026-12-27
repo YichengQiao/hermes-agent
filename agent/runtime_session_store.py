@@ -80,6 +80,25 @@ class WorkerPersistenceError(RuntimeError):
     pass
 
 
+def _read_outbox(path: Path) -> dict:
+    """Check the whole journal before adoption can rewrite it or replay can send a prefix."""
+    try:
+        journal = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (ValueError, RecursionError) as exc:
+        raise WorkerPersistenceError('outbox_corrupt') from exc
+    if not isinstance(journal, dict) or not isinstance(journal.get('scope'), dict):
+        raise WorkerPersistenceError('outbox_corrupt')
+    pending, next_sequence = journal.get('pending'), journal.get('next_sequence')
+    if not isinstance(pending, list) or type(next_sequence) is not int or next_sequence <= len(pending):
+        raise WorkerPersistenceError('outbox_corrupt')
+    for sequence, entry in enumerate(pending, start=next_sequence - len(pending)):
+        if (not isinstance(entry, dict) or type(entry.get('sequence')) is not int
+                or entry['sequence'] != sequence or not isinstance(entry.get('operation'), str)
+                or not isinstance(entry.get('payload'), dict)):
+            raise WorkerPersistenceError('outbox_corrupt')
+    return journal
+
+
 class WorkerRPCRefused(WorkerPersistenceError):
     """Refused before the request left this process, so nothing reached the owner.
 
@@ -398,7 +417,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             if self.path.exists():
                 if self.path.stat().st_size > max_bytes:
                     raise WorkerPersistenceError('outbox_full')
-                self.journal = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                self.journal = _read_outbox(self.path)
                 reconciled = self.journal['scope'] != self.scope
                 if reconciled:
                     self._reconcile_adopted(adopted)

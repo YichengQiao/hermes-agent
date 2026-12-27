@@ -6,6 +6,35 @@ import pytest
 from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError
 
 
+@pytest.mark.parametrize('raw', [
+    b'{bad', b'\xff', b'[]', b'{}',
+    b'{"scope":null,"next_sequence":1,"pending":[]}',
+    b'{"scope":{"session_id":"s"},"next_sequence":true,"pending":[]}',
+    b'{"scope":{"session_id":"s"},"next_sequence":1,"pending":{}}',
+    b'{"scope":{"session_id":"s"},"pending":[{"sequence":1,"operation":"usage.main","payload":{"input_tokens":10}}]}',
+    b'{"scope":{"session_id":"s"},"next_sequence":2,"pending":[{"sequence":2,"operation":"usage.main","payload":{}}]}',
+    b'{"scope":{"session_id":"s"},"next_sequence":3,"pending":['
+    b'{"sequence":1,"operation":"session.activity","payload":{}},{}]}',
+])
+def test_corrupt_outbox_is_preserved_without_partial_replay(tmp_path, raw):
+    scope = {'session_id': 's'}
+    path = tmp_path / 'pending.json'
+    path.write_bytes(raw)
+    calls = []
+
+    def owner(method, **params):
+        calls.append(params)
+        return {}
+
+    with pytest.raises(WorkerPersistenceError, match='^outbox_corrupt$'):
+        RuntimeSessionStore(owner, scope, tmp_path)
+    assert path.read_bytes() == raw
+    assert not calls
+    # A failed open must release the lock so a repaired journal can be reopened.
+    path.write_text(json.dumps(dict(scope=scope, next_sequence=1, pending=[])), encoding='utf-8-sig')
+    RuntimeSessionStore(owner, scope, tmp_path).close()
+
+
 def test_outbox_freezes_failed_payload_and_reopens_exclusively(tmp_path):
     scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
     rows = [{'role': 'user', 'content': 'frozen'}]

@@ -164,6 +164,8 @@ def _wait_receipt(out: dict[str, Any]) -> Optional[bool]:
 class _CaptureMixin:
     """capture()/list_windows()/list_apps()/focus_app() and their window-discovery helpers."""
 
+    _probe_legacy_screenshot = True
+
     # What the last capture() read before its frame; empty for an exact target, which it never looks up.
     capture_listing: list[dict[str, Any]] = []
     # The page its frame shows. Read before and after the frame, to notice a page that loads meanwhile.
@@ -457,18 +459,17 @@ class _CaptureMixin:
     def _capture_vision(self) -> tuple[Optional[str], Optional[str], list[UIElement], str]:
         """Pixels only, ``elements`` always empty: ``(png_b64, mime, [], window_title)``. Drivers advertising the
         cheaper standalone ``screenshot`` tool use it; current drivers folded PNG capture into ``get_window_state``
-        (tree DISCARDED here). Before discovery ran we still try ``screenshot`` first and fall back, so the path
-        self-heals on any driver version."""
+        (tree discarded here). Only probe the legacy tool before discovery on transports that allow it."""
         png_b64, image_mime_type, window_title = None, None, ""
         args = self._gws_args()
         args.pop("tree_format", None)
         args.pop("timeout_ms", None)
-        if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
+        if self._session._has_tool("screenshot") or (
+                self._probe_legacy_screenshot and not self._session.capabilities_discovered):
             png_b64, image_mime_type = _image_from_tool_result(self._call_capture_tool("screenshot", {
                 "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
         if not png_b64:
-            # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
-            # and useful; `elements` stays empty by contract. Keep the compact default on both transports.
+            # No standalone tool or an empty image part. Keep the title but discard the tree.
             gws_out = self._call_capture_tool("get_window_state", args)
             (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
         if not png_b64:

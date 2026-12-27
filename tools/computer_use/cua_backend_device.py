@@ -202,6 +202,10 @@ def _listed_tools(output: str) -> list[SimpleNamespace]:
 class DeviceCuaBackend(CuaDriverBackend):
     """``CuaDriverBackend`` whose driver runs on the user's computer (``_DeviceCuaSession``)."""
 
+    # A one-shot tools/list can return no output. Probing a missing tool over the device CLI
+    # then looks like a lost reply and disarms the target before get_window_state can run.
+    _probe_legacy_screenshot = False
+
     def __init__(self, env_for_call: Callable[[], Any], temp_dir: str, permission_mode: str = "standard",
                  *, windows: bool = False) -> None:
         if permission_mode == "bounded":

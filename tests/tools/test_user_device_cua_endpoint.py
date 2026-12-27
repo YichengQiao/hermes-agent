@@ -80,3 +80,33 @@ def test_windows_capture_and_click_share_one_pipe():
 def test_backend_defaults_to_a_unix_socket():
     session = device.DeviceCuaBackend(Mock, "/tmp")._session
     assert shlex.split(session._driver("status"))[-1].endswith(".sock")
+
+
+@pytest.mark.parametrize("advertised", [False, True])
+def test_device_vision_capture_with_optional_screenshot(advertised):
+    """A one-shot tools/list can return nothing even when the device daemon is healthy."""
+    env = Mock()
+    backend = device.DeviceCuaBackend(lambda: env, "/tmp")
+    png = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42m"
+        "NkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+
+    def run(script, **kwargs):
+        if kwargs.get("stdin_data"):
+            tools = {"id": 2, "result": {"tools": [{"name": "screenshot"}]}}
+            return {"output": json.dumps(tools) if advertised else ""}
+        if " call screenshot " in script and not advertised:
+            return {"returncode": 64, "output": "Unknown tool: screenshot"}
+        if " call get_window_state " in script or " call screenshot " in script:
+            return {"output": json.dumps({"screenshot_png_b64": png})}
+        return {}
+
+    env.execute.side_effect = run
+    backend._session.start()
+    cap = backend.capture(mode="vision", pid=9, window_id=2)
+    assert cap.png_b64 == png
+    assert cap.elements == []
+    calls = [c.args[0] for c in env.execute.call_args_list if " call " in c.args[0]]
+    assert len(calls) == 1
+    assert (" call screenshot " if advertised else " call get_window_state ") in calls[0]

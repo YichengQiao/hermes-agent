@@ -108,8 +108,8 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # ``prompt.submit`` waited behind Desktop's post-create burst (live: acked 8.2 s after Send).
 # A read still leaves the serial queue only when it reaches the head, so it never overtakes a write
 # sent before it, and writes keep arrival order among themselves; only the frames AFTER a read stop
-# waiting for it. The exception is a manual compress and what queued behind it (``_hold_for_compress``):
-# reads of that chat answer from before the summary, since holding them would use up the admission below.
+# waiting for it. While a manual compress or model switch is in flight, reads of that chat
+# may see the previous snapshot: holding them behind the mutation would exhaust read admission.
 # ``session.control.read`` is NOT one: the legacy snapshot asks the goal manager whether a loop is
 # blocked, which clears an expired wait by saving the whole goal it loaded, and a client applies the
 # reply as the loop's state. Beside a later ``/loop pause`` it could undo the persisted pause and
@@ -184,10 +184,10 @@ def _answers_open_request(req: Any) -> bool:
     return isinstance(req, dict) and (req.get("method") in _WS_ANSWER_METHODS or is_response_frame(req))
 
 
-def _starts_compress(req: Any) -> bool:
-    """A manual compress: the one mutation that waits for a model (its summary takes minutes)."""
+def _mutation_operation(req: Any) -> str | None:
     params = req.get("params") if isinstance(req, dict) and req.get("method") == "session.mutate" else None
-    return isinstance(params, dict) and params.get("operation") == "compress"
+    operation = params.get("operation") if isinstance(params, dict) else None
+    return operation if isinstance(operation, str) else None
 
 
 # Per-token streaming frames (STREAMING_EVENT_TYPES) are coalesced: buffered and flushed as a batch on
@@ -566,9 +566,8 @@ class _WSDispatchLanes:
       Stop / correction never waits on the serial lane's in-flight handler;
     * concurrent reads (``_WS_CONCURRENT_READ_METHODS``): bounded tasks beside the serial lane;
     * held lanes: frames waiting for a profile's start, one task per start;
-    * compress lanes: a manual compress and the later frames of ITS session, one task per session, so
-      the summary holds no other chat and never the read admission that keeps the reader (and its
-      ``gateway.ping`` answers) moving.
+    * mutation lanes: a manual compress or model switch can wait on a provider. Keep subsequent
+      changes to that session in order while the serial lane keeps admitting reads for the socket.
 
     A reply that cannot be written sets ``send_failed`` (ends the reader). A reader park past
     ``_WS_READER_PARK_DEADLINE_S`` trips the watchdog, which sets the permanent ``lane_stalled`` flag
@@ -612,9 +611,9 @@ class _WSDispatchLanes:
         # client leaves, so a start that ends a moment later (before the lane resumes) cannot run them.
         self.held_waiting: dict[str, asyncio.Event] = {}
         self.held_dropped: set[str] = set()
-        # Compress lanes, by session id: the running compress first, then what must wait for it. They
+        # Mutation lanes, by session id: the running mutation first, then what must wait for it. They
         # share the held lanes' bound and teardown (``held_room``, ``held_lanes``).
-        self.compressing: dict[str, collections.deque] = {}
+        self.mutating: dict[str, collections.deque] = {}
         # Server monotonic receipt stamps ``(received_at, seq)`` for queued cross-lane-ordered frames,
         # keyed by id(req) so the wire dict is never mutated and bare object() transports stay untouched.
         self._received_at: dict[int, tuple[float, int] | float] = {}
@@ -698,35 +697,38 @@ class _WSDispatchLanes:
             frames.popleft()
             self.held_room.release()
 
-    async def _dispatch_compress(self, sid: str) -> None:
+    async def _dispatch_mutations(self, sid: str) -> None:
         try:
-            await self._drain(self.compressing[sid])
+            await self._drain(self.mutating[sid])
         except _SendFailed:
             self._fail()
         finally:
-            del self.compressing[sid]  # no await since the last pop: a later frame takes the serial lane
+            del self.mutating[sid]  # no await since the last pop: a later frame takes the serial lane
 
-    async def _hold_for_compress(self, req: Any, method: Any) -> bool:
-        """Start a session's compress lane, or queue *req* on the one its session has. The key is the
+    async def _hold_for_mutation(self, req: Any, method: Any) -> bool:
+        """Start a session's mutation lane, or queue *req* on the one its session has. The key is the
         frame's ``session_id``; another id of the same conversation is fenced by the mutation itself."""
-        sid, starts = self._params(req).get("session_id"), _starts_compress(req)
+        sid = self._params(req).get("session_id")
         if not isinstance(sid, str) or not sid:
             return False
-        frames = self.compressing.get(sid)
+        frames = self.mutating.get(sid)
+        starts = _mutation_operation(req) in ("compress", "model")
         if frames is None and not starts:
             return False
-        if method in _WS_COMPRESS_OVERTAKERS and frames and len(frames) == 1 and _starts_compress(frames[0]):
-            return False
+        # A reopen can overtake a summary, but must see the result of a preceding model switch.
+        if method in _WS_COMPRESS_OVERTAKERS and frames and len(frames) == 1:
+            if _mutation_operation(frames[0]) == "compress":
+                return False
         await self.bounded_park(self.held_room.acquire(), "held_room.acquire")
-        frames = self.compressing.get(sid)  # read again: the lane may have drained while we waited
+        frames = self.mutating.get(sid)  # read again: the lane may have drained while we waited
         if frames is not None:
             frames.append(req)
             return True
         if not starts:
             self.held_room.release()
             return False
-        self.compressing[sid] = collections.deque([req])
-        lane = asyncio.create_task(self._dispatch_compress(sid))
+        self.mutating[sid] = collections.deque([req])
+        lane = asyncio.create_task(self._dispatch_mutations(sid))
         self.held_lanes.add(lane)
         lane.add_done_callback(self.held_lanes.discard)
         return True
@@ -840,7 +842,7 @@ class _WSDispatchLanes:
                 # In order instead: a read for a profile still starting waits in that start's held
                 # lane like every frame naming it; a cold session's first read adopts in order.
                 self.read_admission.release()
-            if await self._hold_for_profile_start(req) or await self._hold_for_compress(req, req_method):
+            if await self._hold_for_profile_start(req) or await self._hold_for_mutation(req, req_method):
                 continue
             self.active_serial_req = (req_id, req_method)
             try:

@@ -345,25 +345,33 @@ async def _answered(sock: Socket, *req_ids: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_running_compress_holds_only_its_own_chat(rig):
-    """#175807: a manual compress waits minutes for its summary. More reads than the admission bound
-    behind it, a heartbeat and another chat's send are all answered meanwhile."""
+@pytest.mark.parametrize("operation", ["compress", "model"])
+async def test_a_slow_mutation_holds_only_its_own_chat(rig, operation):
+    """A summary or model lookup must not stall reads, a heartbeat or another chat (#175807, #177204)."""
     sock, gates, started, log = rig
     gates["session.mutate"] = release = asyncio.Event()
-    started["session.mutate"] = summary_started = asyncio.Event()
+    started["session.mutate"] = mutation_started = asyncio.Event()
     task = asyncio.create_task(ws_mod.handle_ws(sock))
     try:
-        sock.inbound.put_nowait(_frame("compress", "session.mutate", "A", operation="compress"))
-        await asyncio.wait_for(summary_started.wait(), timeout=10)
+        sock.inbound.put_nowait(_frame("change", "session.mutate", "A", operation=operation))
+        await asyncio.wait_for(mutation_started.wait(), timeout=10)
+        if operation == "model":
+            # A reopen can read a pre-compression snapshot, but must see a model pick.
+            sock.inbound.put_nowait(_frame("open-A", "session.resume", "A"))
+            sock.inbound.put_nowait(_frame("send-A", "prompt.submit", "A"))
         reads = [f"read-{n}" for n in range(2 * (ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT))]
         for n, read in enumerate(reads):
             sock.inbound.put_nowait(_frame(read, "session.transcript", "AB"[n % 2]))
         sock.inbound.put_nowait(_frame("send-B", "prompt.submit", "B"))
         sock.inbound.put_nowait(rpc("beat", "gateway.ping"))
         await _answered(sock, *reads, "send-B", "beat")
-        assert "done:compress" not in log
+        assert "done:change" not in log
+        assert not {"start:open-A", "start:send-A"} & set(log)
         release.set()
-        await _answered(sock, "compress")
+        await _answered(sock, "change")
+        if operation == "model":
+            await _answered(sock, "open-A", "send-A")
+            assert log.index("done:change") < log.index("start:open-A") < log.index("start:send-A")
     finally:
         release.set()
         sock.inbound.put_nowait(None)

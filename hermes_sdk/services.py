@@ -147,6 +147,14 @@ def configure_sqlite(conn: "sqlite3.Connection", *, label: str = "plugin.db") ->
 class ToolsService(Protocol):
     """Call another tool with the current invocation's grants and approvals."""
 
+    def requires_agent_loop(self, name: str) -> bool:
+        """Return whether a tool needs the agent loop and cannot run through `call`.
+
+        Available during plugin setup. This checks the dispatch route only. A false result
+        does not guarantee the tool exists or that a running call has permission to use it.
+        """
+        ...
+
     def call(self, name: str, args: Mapping[str, object]) -> object:
         """Return a decoded tool result or its original plain text. Requires a running tool."""
         ...

@@ -23,6 +23,7 @@ from approval.tool_policy import tool_policy_block
 from hermes_cli import middleware
 from session_rules.tool_call_entries import LEGACY_TOOL_ALIASES as _LEGACY_TOOL_ALIASES, normalize_tool_call_entries
 from tools import context as tool_context, schemas
+from tools.agent_loop_tools import AGENT_LOOP_TOOLS as _AGENT_LOOP_TOOLS
 from tools.arg_coercion import coerce_tool_args
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforced
 from tools.context import CallIds
@@ -65,10 +66,6 @@ def suppress_post_tool_call_hook(suppressed: bool = True):
         yield
     finally:
         _post_tool_call_hook_suppressed.reset(token)
-
-
-# Intercepted by the agent loop (need agent-level state); dispatch returns a stub error.
-_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task"}
 
 
 # Legacy tool-name aliases imported from session_rules.tool_call_entries above (name pinned by model_tools facade).

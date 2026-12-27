@@ -1811,6 +1811,17 @@ Call another tool with the current invocation's grants and approvals.
 class ToolsService(Protocol): ...
 ```
 
+### ToolsService.requires_agent_loop [#tools-service-requires-agent-loop]
+
+Return whether a tool needs the agent loop and cannot run through `call`.
+
+Available during plugin setup. This checks the dispatch route only. A false result
+does not guarantee the tool exists or that a running call has permission to use it.
+
+```python
+ToolsService.requires_agent_loop(name: str) -> bool
+```
+
 ### ToolsService.call [#tools-service-call]
 
 Return a decoded tool result or its original plain text. Requires a running tool.

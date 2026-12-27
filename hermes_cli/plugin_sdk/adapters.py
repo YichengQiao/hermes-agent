@@ -78,6 +78,12 @@ class _Tools:
         self._ctx = ctx
         self._check = check
 
+    def requires_agent_loop(self, name: str) -> bool:
+        self._check()
+        from tools.agent_loop_tools import requires_agent_loop
+
+        return requires_agent_loop(name)
+
     def call(self, name: str, args: Mapping[str, object]) -> object:
         self._check()
         return self._ctx.call_tool(name, dict(args))

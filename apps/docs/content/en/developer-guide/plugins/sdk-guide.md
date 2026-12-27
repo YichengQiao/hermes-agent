@@ -140,6 +140,13 @@ describes the parent process even when your code runs in a plugin host.
 | Fetch data | `services.http.request` | The host checks destinations and applies declared authentication. |
 | Store plugin state | `services.state` ([`StateService`](./sdk/services.md#state-service)) | JSON key-value store separate from `data_dir` files. |
 
+During setup, use [`services.tools.requires_agent_loop(name)`](./sdk/services.md#tools-service-requires-agent-loop)
+to decide which calls to hand back to the agent. For example, a plugin can prepare a
+`delegate_task` request for the coordinator to issue. Calling it through `services.tools.call`
+fails even when it appears in the running tool's selection. The same applies to `todo_list`,
+`memory` and `session_search`. A false result leaves the normal tool selection and approval
+checks in place.
+
 For `services.state` and `services.settings`, pass `None` or another JSON value as a `get()` default — `object()` sentinel identity is not preserved in host mode. Use `services.skills()` for installed skill folders and `services.host_settings.get(key)` for
 `display.language` or `terminal.backend`. `services.secrets.set` accepts only required names
 and respects administrator pins. A plugin cannot use it to write another plugin's settings.

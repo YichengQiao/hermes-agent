@@ -284,6 +284,40 @@ def pick(ctx, args):
     assert json.loads(capsys.readouterr().out) == ['b', ['b'], 'hidden', True, 'deep']
 
 
+def test_setup_can_identify_agent_loop_tools_before_a_nested_call(package):
+    from tools.calls import handle_function_call
+
+    _, activate, _ = package
+    activate("""
+from hermes_sdk import Plugin, ToolCall
+
+plugin = Plugin()
+routes = {}
+
+@plugin.setup
+def start(ctx):
+    for name in ("delegate_task", "memory", "session_search", "todo_list", "todo", "inner", "missing"):
+        routes[name] = ctx.services.tools.requires_agent_loop(name)
+
+@plugin.tool
+def inner(ctx: ToolCall):
+    return {"ok": True}
+
+@plugin.tool
+def outer(ctx: ToolCall):
+    return [routes, ctx.services.tools.call("inner", {}), ctx.services.tools.call("delegate_task", {})]
+""", "provides_tools: [outer, inner]\n")
+
+    result = handle_function_call("outer", {}, enabled_tools=["outer", "inner", "delegate_task"])
+    routes, inner, refused = json.loads(result)
+    assert {name for name, required in routes.items() if required} == {
+        "delegate_task", "memory", "session_search", "todo_list", "todo",
+    }
+    assert not routes["missing"] and not routes["inner"]
+    assert inner == {"ok": True}
+    assert "agent loop" in refused["error"]
+
+
 def test_nested_tool_inherits_the_callers_selection_and_stop_signal(package, monkeypatch):
     from tools.calls import handle_function_call
     from tools.context import set_interrupt

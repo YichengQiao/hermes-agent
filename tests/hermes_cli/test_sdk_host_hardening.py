@@ -344,6 +344,7 @@ def test_services_disposal_fence_covers_all_facades_and_state_adapter(tmp_path: 
         lambda: svc.profile,
         lambda: svc.process_role,
         lambda: svc.skills(),
+        lambda: tools.requires_agent_loop("delegate_task"),
         lambda: tools.call("t", {}),
         lambda: cron.list(),
         lambda: mcp.call("s", "t"),

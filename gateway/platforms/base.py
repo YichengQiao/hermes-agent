@@ -1546,10 +1546,7 @@ class SendResult:
 # pinned the send coroutine and froze inbound on every platform).
 _SEND_RETRY_INLINE_WAIT_CAP_SECS = 60.0
 
-# Platform-neutral send-failure kinds for ``SendResult.error_kind``: too_long (size cap),
-# bad_format (markup rejected; plain-text retry fixes), forbidden (the bot CANNOT reach the user),
-# not_found (chat/thread/message gone), rate_limited, transient (connection-level, retry-safe),
-# unknown.
+# Platform-neutral SendResult.error_kind values. A transient outage alone does not prove a retry is safe.
 SEND_ERROR_KINDS = frozenset(
     {"too_long", "bad_format", "forbidden", "not_found", "rate_limited", "transient", "unknown"})
 
@@ -1574,6 +1571,8 @@ def _any_in(blob: str, *needles: str) -> bool:
     return any(n in blob for n in needles)
 
 
+_SERVICE_UNAVAILABLE = re.compile(r"\b(?:service\s+unavailable|http(?:/\d(?:\.\d)?)?\s+503)\b|^\s*503\s*$")
+
 # Ordered (kind, predicate) table for classify_send_error — first match wins.
 _SEND_ERROR_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
     ("too_long", lambda b: _any_in(b, "message_too_long", "too long", "message is too long")),
@@ -1586,7 +1585,7 @@ _SEND_ERROR_CLASSIFIERS: tuple[tuple[str, Callable[[str], bool]], ...] = (
         "not enough rights", "have no rights", "not a member")),
     ("not_found", lambda b: _any_in(b, *_CHAT_LEVEL_NOT_FOUND_SUBSTRINGS, *_SUBCHAT_NOT_FOUND_SUBSTRINGS)),
     ("rate_limited", lambda b: _any_in(b, "flood", "too many requests", "retry after", "rate limit")),
-    ("transient", lambda b: _any_in(b, *_RETRYABLE_ERROR_PATTERNS, "connecttimeout")))
+    ("transient", lambda b: _any_in(b, *_RETRYABLE_ERROR_PATTERNS) or bool(_SERVICE_UNAVAILABLE.search(b))))
 
 
 def classify_send_error(exc: Optional[BaseException], error_text: str = "") -> str:

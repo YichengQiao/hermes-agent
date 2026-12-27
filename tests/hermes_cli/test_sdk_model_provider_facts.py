@@ -372,6 +372,8 @@ def contacted(monkeypatch) -> list[str]:
         hosts.append(str(address[0] if isinstance(address, tuple) else address))
         raise ConnectionRefusedError
 
+    # Record the requested host even when the OS supplies a system proxy.
+    monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.delenv("LM_BASE_URL", raising=False)

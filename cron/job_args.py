@@ -257,6 +257,26 @@ def _normalize_deliver_param(value: Any) -> Optional[str]:
     return str(value).strip() or None
 
 
+def _validate_local_origin(
+    origin: Optional[dict], deliver: Optional[str], failure_deliver: Optional[str],
+) -> Optional[str]:
+    """A local chat's receipt is in its own profile. The ticker admits results only in the job's store."""
+    if not origin or origin.get("platform") != "local":
+        return None
+    # With a captured origin, create_job defaults an omitted destination to "origin".
+    targets = f"{deliver or 'origin'},{failure_deliver or ''}"
+    if "origin" not in _clean_str_list(targets.split(",")):
+        return None
+    from gateway.session_context import get_session_env
+    from hermes_constants import get_hermes_home, profile_name_for_home
+    chat_profile = get_session_env("HERMES_SESSION_PROFILE")
+    job_profile = profile_name_for_home(get_hermes_home())
+    if chat_profile and job_profile and chat_profile != job_profile:
+        return ("Cannot deliver to origin from a different profile. Create the job in the local chat's "
+                "profile or choose another delivery target.")
+    return None
+
+
 def _validate_bot_chat_deliver(deliver: Optional[str]) -> Optional[str]:
     """Validate ``bot-chat[:<profile>]`` deliver elements at create time: Bot Chat delivery is
     machine-local, so the profile must exist where the scheduler fires (Desktop rosters may

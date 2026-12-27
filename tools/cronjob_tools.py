@@ -65,7 +65,8 @@ from cron.job_args import (
     _validate_bot_chat_deliver,
     _validate_context_from_refs,
     _validate_cron_base_url,
-    _validate_cron_script_path)
+    _validate_cron_script_path,
+    _validate_local_origin)
 from cron.inbox import default_deliver as _inbox_default_deliver
 from cron.inbox import script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
@@ -724,6 +725,7 @@ def _with_guidance(result: dict[str, Any], job: dict[str, Any], deliver: Optiona
 def _action_create(a: dict[str, Any]) -> str:
     prompt, script = a["prompt"], a["script"]
     deliver = _normalize_deliver_param(a["deliver"])
+    failure_deliver = _normalize_deliver_param(a["failure_deliver"])
     if not a["schedule"]:
         return tool_error("schedule is required for create", success=False)
     canonical_skills = _canonical_skills(a["skill"], a["skills"])
@@ -750,8 +752,8 @@ def _action_create(a: dict[str, Any]) -> str:
         # bot-chat targets are machine-local: fail the CREATE, not the run.
         or _validate_bot_chat_deliver(deliver)
         # failure_deliver shares deliver's grammar and validators.
-        or _validate_bot_chat_deliver(_normalize_deliver_param(a["failure_deliver"]))
-        or _inbox_script_job_error(_no_agent, deliver, _normalize_deliver_param(a["failure_deliver"]))
+        or _validate_bot_chat_deliver(failure_deliver)
+        or _inbox_script_job_error(_no_agent, deliver, failure_deliver)
         or (a["context_from"] and _validate_context_from_refs(
             [a["context_from"]] if isinstance(a["context_from"], str) else a["context_from"])))
     if error:
@@ -760,15 +762,19 @@ def _action_create(a: dict[str, Any]) -> str:
     context_from = a["context_from"]
     if a["continuity"] is not None:
         context_from = _apply_continuity(context_from, a["continuity"])
+    # Desktop/Web agent jobs can file into the Inbox. A script-only job has no run session to file.
+    destination = _resolve_cron_context_deliver(deliver)
+    if not _no_agent:
+        destination = _inbox_default_deliver(destination)
+    failure_destination = _resolve_cron_context_deliver(failure_deliver)
+    origin = _origin_from_env(a["schedule"], _normalize_optional_job_value(a["timezone"]))
+    if error := _validate_local_origin(origin, destination, failure_destination):
+        return tool_error(error, success=False)
     from cron.scheduler import CronSchedulerRegistrationError, create_job_with_scheduler_registration
     try:
         job = create_job_with_scheduler_registration(
             prompt=prompt or "", schedule=a["schedule"], name=a["name"], repeat=a["repeat"],
-            # A Desktop/Web chat that is not the Bot Chat files agent results into the Inbox
-            # (cron/inbox.py); a script-only job writes no run session to file, so it keeps its default.
-            deliver=(_resolve_cron_context_deliver(deliver) if _no_agent
-                     else _inbox_default_deliver(_resolve_cron_context_deliver(deliver))),
-            origin=_origin_from_env(a["schedule"], _normalize_optional_job_value(a["timezone"])),
+            deliver=destination, origin=origin,
             skills=canonical_skills,
             model=_normalize_optional_job_value(a["model"]), provider=_normalize_optional_job_value(a["provider"]),
             base_url=_normalize_optional_job_value(a["base_url"], strip_trailing_slash=True),
@@ -785,7 +791,7 @@ def _action_create(a: dict[str, Any]) -> str:
             grace_minutes=a["grace_minutes"],
             jitter_seconds=a["jitter_seconds"],
             pinned=bool(a["pinned"]),
-            failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
+            failure_deliver=failure_destination,
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
             # A model-initiated create asks inside create_job, once the record is final and valid.
             approve=(job_consent := consent.NewJobConsent(a["raw_args"] or {})) if a["approve"] else None,

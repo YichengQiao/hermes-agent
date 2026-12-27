@@ -25,6 +25,22 @@ def _read(tmp_path, *path):
     return node
 
 
+@pytest.mark.parametrize(("literal", "expected"), [
+    ('{"enabled": true, "effort": "thinking"}', {"enabled": True, "effort": "thinking"}),
+    ("{enabled: false}", {"enabled": False}),
+    ("off", {"enabled": False}),
+    ("no", {"enabled": False}),
+    ("none", {"enabled": False}),
+    ("high", {"enabled": True, "effort": "high"}),
+])
+def test_reasoning_effort_round_trip(tmp_path, monkeypatch, literal, expected):
+    from hermes_constants import resolve_reasoning_config
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cfg.set_config_value("agent.reasoning_effort", literal)
+    assert resolve_reasoning_config(cfg.load_config()) == expected
+
+
 class TestNumericCoercion:
     def test_negative_int(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

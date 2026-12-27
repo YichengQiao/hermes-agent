@@ -2737,18 +2737,17 @@ def _looks_structured_value(value: str) -> bool:
 
 
 def _coerce_config_set_value(key: str, value: str) -> Any:
-    """Auto-coerce a ``hermes config set`` string to bool/None/int/float/list/dict.
-    String-typed settings (per ``DEFAULT_CONFIG``) are preserved verbatim so enum members such as
-    ``approvals.mode="off"`` never become booleans. List/mapping literals are parsed so
-    isinstance-gated readers see real structures; the trigger is conservative.
-    Bare ``model`` is the exception: its string default is the model-id shorthand, so a structured
-    literal there is parsed for the section guard to gate instead of riding into model.default
-    as a bogus id (#131435)."""
-    if isinstance(_default_value_for_key(key), str) and _legacy_boolean_word(key, value) is None and not (
-            key == "model" and _looks_structured_value(value)):
-        return value
+    """Parse scalars and structured literals, preserving string enums like ``approvals.mode=off``.
+    Bare ``model`` parses structured literals for the section guard (#131435). Reasoning effort
+    accepts mappings and YAML booleans, but ``none`` disables reasoning instead of clearing it."""
     stripped = value.strip()
     lower = stripped.lower()
+    if key == "agent.reasoning_effort":
+        if lower == "none":
+            return value
+    elif isinstance(_default_value_for_key(key), str) and _legacy_boolean_word(key, value) is None and not (
+            key == "model" and _looks_structured_value(value)):
+        return value
     if lower in _SCALAR_WORDS:
         return _SCALAR_WORDS[lower]
     quoted = _quoted_bool(stripped) if isinstance(_default_value_for_key(key), bool) else None

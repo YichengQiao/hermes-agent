@@ -262,15 +262,18 @@ def _aux_inherits_main_route(agent: Any, aux_model: str, aux_base_url: str) -> b
     return not main_base or normalize_route_base_url(aux_base_url) == main_base
 
 
-def _configured_compression_context_length(agent: Any) -> Optional[int]:
-    """``auxiliary.compression.context_length`` as configured now (a session's side tasks follow its
-    profile, so the value captured at agent start can belong to an earlier summariser)."""
-    try:
-        from agent.auxiliary_task_config import _get_auxiliary_task_config
-        raw = _get_auxiliary_task_config("compression").get("context_length")
-    except Exception:
-        logger.debug("Compression context_length unreadable; using the value from agent start", exc_info=True)
-        return getattr(agent, "_aux_compression_context_length_config", None)
+def _configured_compression_context_length(agent: Any, fallback_label: str) -> Optional[int]:
+    """A context pin belongs to the selected route. An unpinned fallback uses its own model metadata."""
+    if fallback_label:
+        from agent.auxiliary_client import _fallback_chain_entry
+        raw = (_fallback_chain_entry("compression", fallback_label) or {}).get("context_length")
+    else:
+        try:
+            from agent.auxiliary_task_config import _get_auxiliary_task_config
+            raw = _get_auxiliary_task_config("compression").get("context_length")
+        except Exception:
+            logger.debug("Compression context_length unreadable; using the value from agent start", exc_info=True)
+            return getattr(agent, "_aux_compression_context_length_config", None)
     try:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
@@ -311,6 +314,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
         except Exception:
             _aux_cfg_provider = ""
         client, aux_model = get_text_auxiliary_client("compression", main_runtime=agent._current_main_runtime())
+        fb_label = ""
         if client is None or not aux_model:
             fb_client, fb_model, fb_label = _try_configured_fallback_for_unavailable_client(
                 "compression", _aux_cfg_provider
@@ -344,7 +348,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
         _aux_provider = (
             _aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(agent, "provider", "")
         )
-        _aux_cfg_ctx = _configured_compression_context_length(agent)
+        _aux_cfg_ctx = _configured_compression_context_length(agent, fb_label)
         if _aux_cfg_ctx is None and _aux_inherits_main_route(agent, aux_model, aux_base_url):
             # Same model on the same route: reuse the main model's already-resolved window (which honours
             # model.context_length / provider pins). Re-resolving from scratch lost the pin and auto-lowered

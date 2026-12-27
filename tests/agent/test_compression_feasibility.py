@@ -322,17 +322,30 @@ def test_an_edited_fallback_chain_reprobes_a_warm_agent(monkeypatch):
     agent._emit_warning = lambda message: None
     agent._compression_feasibility_checked = False
 
-    def task(fallback_model):
-        return {"compression": {"provider": "deepseek", "model": "primary", "fallback_chain": [
-            {"provider": "custom", "model": fallback_model, "base_url": "http://localhost:9/v1", "api_key": "test-key"}]}}
+    url = "http://localhost:9/v1"
+    agent._custom_providers = [{"name": "backup", "base_url": url, "models": {
+        "large": {"context_length": 900_000}, "small": {"context_length": 80_000}}}]
 
-    windows = {"large": 900_000, "small": 80_000}
+    def task(model, **overrides):
+        return {"compression": {"provider": "deepseek", "model": "primary", "context_length": 900_000,
+                                "fallback_chain": [
+                                    {"provider": "deepseek", "context_length": 500_000},
+                                    {"provider": "custom", "model": model, "base_url": url,
+                                     "api_key": "test-key", **overrides}]}}
+
     with patch("agent.auxiliary_client._resolve_task_provider_model",
-               return_value=("deepseek", "primary", None, None, None)), \
-         patch("agent.model_metadata.get_model_context_length", side_effect=lambda model, *a, **k: windows[model]):
+               return_value=("deepseek", "primary", None, None, None)):
         with session_auxiliary_scope(task("large")):
             ensure_compression_feasibility_checked(agent, 200_000)
         assert agent._compression_feasibility_checked and compressor.threshold_tokens == 750_000
+        with session_auxiliary_scope(task("small")):
+            ensure_compression_feasibility_checked(agent, 200_000)
+        assert compressor.threshold_tokens == 80_000
+
+        # Only the selected fallback's pin overrides its provider's model window.
+        with session_auxiliary_scope(task("small", context_length=120_000)):
+            ensure_compression_feasibility_checked(agent, 200_000)
+        assert compressor.threshold_tokens == 120_000
         with session_auxiliary_scope(task("small")):
             ensure_compression_feasibility_checked(agent, 200_000)
     assert compressor.threshold_tokens == 80_000

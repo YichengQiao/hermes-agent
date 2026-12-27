@@ -257,6 +257,28 @@ def _normalize_deliver_param(value: Any) -> Optional[str]:
     return str(value).strip() or None
 
 
+def _validate_origin_platform(
+    origin: Optional[dict], deliver: Optional[str], failure_deliver: Optional[str],
+) -> Optional[str]:
+    """Reject an unrecognized return address without redirecting the report to a home channel."""
+    # create_job defaults to origin when the session supplied one. Check both effective lanes.
+    targets = f"{deliver or 'origin'},{failure_deliver or ''}"
+    if not origin or "origin" not in _clean_str_list(targets.split(",")):
+        return None
+    from gateway.config import Platform
+
+    try:
+        # Same lookup as delivery, including registered adapters without a home-channel setting.
+        Platform(origin["platform"].lower())
+    except (ValueError, KeyError):
+        from cron.scheduler_preflight import shared_route_serves
+
+        if not shared_route_serves(origin):
+            return (f"Cannot deliver to origin from unregistered platform '{origin['platform']}'. "
+                    "Choose a connected destination or use 'local' to save the output without sending it.")
+    return None
+
+
 def _validate_bot_chat_deliver(deliver: Optional[str]) -> Optional[str]:
     """Validate ``bot-chat[:<profile>]`` deliver elements at create time: Bot Chat delivery is
     machine-local, so the profile must exist where the scheduler fires (Desktop rosters may

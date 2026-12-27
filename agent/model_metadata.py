@@ -34,7 +34,8 @@ from hermes_constants import OPENROUTER_MODELS_URL, openrouter_variant_base
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, unpriced_replay_fields, without_persistence_fields
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
 from agent.model_metadata_token_memo import (  # _MSG_TOKENS_CACHE: tests and benches read it here
-    _MSG_TOKENS_CACHE, MemoPins, lookup_message_tokens, message_fingerprint, remember_message_tokens,
+    _MSG_TOKENS_CACHE, MemoPins, identity_token_weights, lookup_identity_tokens, lookup_message_tokens, message_fingerprint, remember_identity_tokens,
+    remember_message_tokens,
 )
 from agent.media_input import AUDIO_PART_TYPES, audio_context_tokens
 from session_rules.turns import _IMAGE_PART_TYPES
@@ -2284,7 +2285,7 @@ def estimate_tokens_rough(text: str) -> int:
 
 def estimate_messages_tokens_rough(messages: list[dict[str, Any]], *, charge_stale_thinking: bool = True) -> int:
     """Rough token estimate for a message list (pre-flight only). Images cost the per-image price
-    learned from provider usage (``agent.image_token_cost``; flat default before calibration)
+    learned from provider usage (``agent.compaction.media``; flat default before calibration)
     rather than their base64 length. ``charge_stale_thinking=False`` mirrors the tail-budget
     walk (``context_compressor._estimate_msg_budget_tokens``): on non-echo routes stale reasoning
     rides the wire only for the NEWEST assistant turn, so excluding it keeps the compaction TRIGGER
@@ -2296,10 +2297,15 @@ def estimate_messages_tokens_rough(messages: list[dict[str, Any]], *, charge_sta
 
 def message_token_weights(messages: list[dict[str, Any]]):
     """Price each row with one image cost and provider registry scope per walk."""
-    from agent.image_token_cost import current_image_token_cost
+    from agent.compaction.context_accounting import current_image_token_cost
     from providers import bound_registry_key
     image_cost, scope = current_image_token_cost(), bound_registry_key()
-    return (_estimate_message_tokens_cached(msg, image_cost, scope) for msg in messages)
+    stripped = [without_persistence_fields(m) if type(m) is dict else m for m in messages]
+    weights = identity_token_weights(scope, stripped, image_cost)
+    return (
+        weight if weight is not None else _estimate_message_tokens_cached(msg, image_cost, scope)
+        for msg, weight in zip(messages, weights)
+    )
 
 
 def estimate_native_anthropic_messages_tokens_rough(messages: list[dict[str, Any]]) -> int:
@@ -2346,19 +2352,27 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int, scope: tuple[str,
         return _estimate_message_tokens_without_images(msg), _count_image_tokens(msg, 1)
     replay = codex_reasoning_replay_tokens(msg)  # stamp lives in display_metadata, outside the memo key
     try:
-        pins = MemoPins()
         # Persistence-only fields (identity, timestamps, display metadata) never reach the estimate:
         # keep them out of the key so stamping them neither costs a walk nor misses the memo.
-        key = (scope, message_fingerprint(
-            without_persistence_fields(msg) if type(msg) is dict else msg, pins))
+        # Pins are collected only on a miss (below): the hit path is the per-request walk.
+        stripped = without_persistence_fields(msg) if type(msg) is dict else msg
+        identity = lookup_identity_tokens(scope, stripped)
+        if identity is not None:
+            return identity[0] + identity[1] * image_cost + replay
+        key = (scope, message_fingerprint(stripped))
         cached = lookup_message_tokens(key)
     except Exception:
         text, images = _compute()
         return text + images * image_cost + replay
     if cached is not None:
+        remember_identity_tokens(scope, stripped, cached[1], cached[2], key)
         return cached[1] + cached[2] * image_cost + replay
     text, images = _compute()
+    pins = MemoPins()
+    message_fingerprint(stripped, pins)
     remember_message_tokens(key, (pins, text, images))
+    if lookup_message_tokens(key) is not None:  # refused (over budget) rows stay unmemoized
+        remember_identity_tokens(scope, stripped, text, images, key)
     return text + images * image_cost + replay
 
 
@@ -2385,7 +2399,7 @@ def _count_image_tokens(msg: dict[str, Any], cost_per_image: int) -> int:
 def _wire_message_shadow(msg: dict[str, Any]) -> dict[str, Any]:
     """Shadow of a message holding only what the provider actually receives.
     * ``api_content`` SUBSTITUTES ``content`` (mirrors ``turn_context.substitute_api_content`` exactly):
-      only a non-empty STRING sidecar on a user/assistant row displaces content; substituting any
+      only a non-empty STRING sidecar on a user/assistant row without parts displaces content; any
       other shape would UNDERcount — the dangerous direction.
     * Base64 images become a placeholder; ``_count_image_tokens`` charges them flat.
     * ``reasoning`` never ships as-is (request builds pop it after optionally promoting it into
@@ -2394,8 +2408,8 @@ def _wire_message_shadow(msg: dict[str, Any]) -> dict[str, Any]:
       ciphertext, never priced by bytes (a native compaction checkpoint alone can be 5M chars,
       #100611); replayed reasoning is priced at its provider-reported count by
       ``replayed_reasoning.codex_reasoning_replay_tokens``."""
-    sidecar = msg.get("api_content")
-    sidecar_wins = isinstance(sidecar, str) and bool(sidecar) and msg.get("role") in ("user", "assistant")
+    sidecar = msg.get("api_content") if isinstance(msg.get("api_content"), str) else ""
+    sidecar_wins = bool(sidecar) and msg.get("role") in ("user", "assistant") and not isinstance(msg.get("content"), list)
     drop_reasoning_dup = isinstance(_rc := msg.get("reasoning_content"), str) and bool(_rc.strip())
     unpriced = unpriced_replay_fields()
     shadow: dict[str, Any] = {}

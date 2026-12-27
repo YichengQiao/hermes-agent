@@ -1050,6 +1050,10 @@ class MCPServerTask:
         try:
             return await call("discover")
         except Exception as exc:
+            # A version rejection identifies a modern peer. The SDK has already
+            # tried any mutual version, so initialize would mask the discovery error.
+            if _errors._jsonrpc_matches(_unwrap_exception_group(exc), (-32022,), ()):
+                raise
             if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
                 raise
             logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)

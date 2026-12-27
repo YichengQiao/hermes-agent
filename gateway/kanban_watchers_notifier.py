@@ -735,7 +735,7 @@ class _KanbanNotification:
             adapter=self.adapter, chat_id=chat_id, metadata=metadata,
             event_payload=getattr(ev, "payload", None), task=self.task,
         )
-        lines = [t(f"gateway.kanban.ping.{key}", head=self.head, files=", ".join(names)[:300])
+        lines = [t(f"gateway.kanban.ping.{key}", head=self.head, files=", ".join(names))
                  for key, names in (("artifact_failed", refused), ("artifact_unconfirmed", unconfirmed)) if names]
         if not lines:
             return

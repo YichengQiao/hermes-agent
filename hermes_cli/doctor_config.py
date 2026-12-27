@@ -620,6 +620,22 @@ def _drift_stale_root_keys(f: Finding, should_fix: bool, config_path) -> None:
     f.fixed += 1
 
 
+def _note_former_turn_cap(value, config_path) -> None:
+    """Installers and setup wrote these caps. An intentional cap looks identical."""
+    from hermes_cli.config import is_managed
+    from hermes_cli.config_backend import ConfigLockedError
+    from hermes_cli.config_store import check_key_write_locks
+
+    if str(value).strip() not in {"60", "90", "150", "500"} or is_managed():
+        return
+    try:
+        check_key_write_locks(config_path.parent, sets=("agent.max_turns",))
+    except ConfigLockedError:
+        return
+    check_info(f"agent.max_turns={value} matches a former default and limits tool iterations per turn. "
+               "If unintended, restore the unlimited default with 'hermes config set agent.max_turns unlimited'.")
+
+
 def _drift_max_iterations_ghost(f: Finding, should_fix: bool, config_path) -> None:
     """A stale HERMES_MAX_ITERATIONS in .env shadows agent.max_turns in config.yaml.
 
@@ -640,6 +656,7 @@ def _drift_max_iterations_ghost(f: Finding, should_fix: bool, config_path) -> No
     cfg_max_turns = agent_cfg.get("max_turns") if isinstance(agent_cfg, dict) else None
     if cfg_max_turns is None:
         cfg_max_turns = raw_config.get("max_turns")  # legacy root-level key counts too
+    _note_former_turn_cap(cfg_max_turns, config_path)
     env_ghost = load_env().get("HERMES_MAX_ITERATIONS")
     if cfg_max_turns is None or env_ghost is None or str(cfg_max_turns).strip() == str(env_ghost).strip():
         return

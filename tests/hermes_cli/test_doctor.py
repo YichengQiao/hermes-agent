@@ -1388,6 +1388,18 @@ class TestDoctorStaleMaxIterationsDrift:
             monkeypatch, tmp_path, fix=False, ghost=None, cfg_turns=400,
         )
         assert "shadows" not in out
+        assert "hermes config set agent.max_turns unlimited" not in out
+
+    @pytest.mark.parametrize("limit", [60, 90, 150, 500])
+    def test_former_turn_caps_are_advisory_even_with_fix(self, monkeypatch, tmp_path, capsys, limit):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(doctor_mod, "HERMES_HOME", tmp_path)
+        config_mod.set_config_value("agent.max_turns", str(limit))
+        doctor_config._check_config_drift(True)
+        out = capsys.readouterr().out
+        assert f"agent.max_turns={limit}" in out
+        assert "hermes config set agent.max_turns unlimited" in out
+        assert config_mod.read_user_config_raw()["agent"]["max_turns"] == limit
 
 
 class TestDoctorLegacyCustomProvidersResidue:

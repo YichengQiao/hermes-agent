@@ -5,11 +5,13 @@ import base64
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from mcp import types
 from mcp.server import MCPServer
@@ -552,6 +554,13 @@ class RunningFakeHttpMcpServer:
             if self.ssl_cert_reqs is not None:
                 cfg_kwargs["ssl_cert_reqs"] = self.ssl_cert_reqs
         config = uvicorn.Config(wrapped, **cfg_kwargs)
+        if self.ssl_certfile:
+            # An earlier client can inject truststore's client-only wrapper into ssl.
+            # Build the server context before starting the thread, then restore the client default.
+            from agent.ssl_verify import _stdlib_ssl_context_class
+
+            with patch.object(ssl, "SSLContext", _stdlib_ssl_context_class()):
+                config.load()
         self._server = uvicorn.Server(config)
 
         def _serve() -> None:

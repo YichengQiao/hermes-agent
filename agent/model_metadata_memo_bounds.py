@@ -11,6 +11,7 @@ import weakref
 from contextlib import contextmanager
 from typing import Any
 
+from agent import model_metadata_http
 from agent.cache_bounds import drop_expired, evict_oldest
 
 # Same bound as ``agent.codex_service_tiers._MAX_CATALOGS`` for the same token-fingerprint keys.
@@ -23,19 +24,29 @@ _fetches: "weakref.WeakValueDictionary[tuple[str, str], threading.Lock]" = weakr
 
 @contextmanager
 def one_fetch(memo_key: tuple[str, str]):
-    """Hold while fetching ``memo_key``'s catalog: a second caller with the same key waits for that reply."""
+    """Share a catalog fetch for up to one probe deadline, then allow an independent lookup."""
     with MEMO_LOCK:
         lock = _fetches.setdefault(memo_key, threading.Lock())
-    with lock:
+    acquired = lock.acquire(timeout=model_metadata_http.TOTAL_DEADLINE_S)
+    try:
         yield
+    finally:
+        if acquired:
+            lock.release()
 
 
-def remember_endpoint_models(memo_key: tuple[str, str], cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def remember_endpoint_models(
+    memo_key: tuple[str, str], cache: dict[str, dict[str, Any]], *, started_at: float | None = None,
+) -> dict[str, dict[str, Any]]:
     """Publish a ``/models`` catalog, sweeping expired ones (the reader refetches those anyway)."""
     from agent import model_metadata as mm  # facade seam: tests swap the memo dicts there
     with MEMO_LOCK:
         now = time.time()
         drop_expired(mm._endpoint_model_metadata_cache, mm._endpoint_model_metadata_cache_time, mm._ENDPOINT_MODEL_CACHE_TTL, now)
+        # A waiter that stopped sharing may already have published a usable list while we probed.
+        if started_at is not None and mm._endpoint_model_metadata_cache_time.get(memo_key, 0) > started_at:
+            if published := mm._endpoint_model_metadata_cache.get(memo_key):
+                return published
         mm._endpoint_model_metadata_cache[memo_key] = cache
         mm._endpoint_model_metadata_cache_time[memo_key] = now
     return cache

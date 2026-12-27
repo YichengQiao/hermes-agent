@@ -782,7 +782,7 @@ def detect_local_server_type(base_url: str, api_key: object = "") -> Optional[st
                 try:
                     for url in urls:
                         try:
-                            r = client.get(url)
+                            r = model_metadata_http.probe_server_type(client, url)
                         except httpx.HTTPStatusError as rejected:  # closed on its headers: the body may trickle in
                             r = rejected.response
                         if r.status_code == 200:
@@ -986,13 +986,12 @@ def fetch_endpoint_model_metadata(base_url: str, api_key: object = "", force_ref
         memo = _endpoint_disk_cache_get(disk_slot) if not local and (disk_slot := _endpoint_disk_slot(memo_key)) else None
         if memo is not None:
             return _remember_endpoint_models(memo_key, memo)
-        # Startup looks the window up from several threads: one asking with the same key while the list is on
-        # its way takes that reply instead of waiting out a second one (#177102).
+        # Concurrent startup lookups share one request until the probe deadline (#177102).
         with one_fetch(memo_key):
             cached = _remembered_endpoint_models(memo_key)
             return cached if cached is not None else fetch_endpoint_model_metadata(base_url, api_key, force_refresh=True)
-    # Blackholed: return empty WITHOUT caching so it is retried once the entry expires.
-    if _endpoint_blackholed(normalized):
+    started_at = time.time()
+    if _endpoint_blackholed(normalized):  # leave uncached for a retry once the entry expires
         return {}
     alternate = normalized[:-3].rstrip("/") if normalized.endswith("/v1") else normalized + "/v1"
     candidates = [normalized] + ([alternate] if alternate != normalized else [])
@@ -1002,7 +1001,7 @@ def fetch_endpoint_model_metadata(base_url: str, api_key: object = "", force_ref
     if local:
         try:
             if detect_local_server_type(normalized, api_key=api_key) == "lm-studio":
-                return _remember_endpoint_models(memo_key, _lmstudio_native_models(normalized, headers))
+                return _remember_endpoint_models(memo_key, _lmstudio_native_models(normalized, headers), started_at=started_at)
         except Exception as exc:
             last_error = exc
             _note_if_connect_timeout(exc, normalized)
@@ -1025,15 +1024,16 @@ def fetch_endpoint_model_metadata(base_url: str, api_key: object = "", force_ref
             if any(m.get("owned_by") == "llamacpp" for m in payload.get("data", []) if isinstance(m, dict)):
                 with contextlib.suppress(Exception):
                     _apply_llamacpp_props(cache, request_candidate, headers, verify)
-            if cache and not local and (disk_slot := _endpoint_disk_slot(memo_key)):
+            published = _remember_endpoint_models(memo_key, cache, started_at=started_at)
+            if published is cache and cache and not local and (disk_slot := _endpoint_disk_slot(memo_key)):
                 _endpoint_disk_cache_put(disk_slot, cache)
-            return _remember_endpoint_models(memo_key, cache)
+            return published
         except Exception as exc:
             last_error = exc
             _note_if_connect_timeout(exc, normalized)
     if last_error:
         logger.debug("Failed to fetch model metadata from %s/models: %s", normalized, last_error)
-    return _remember_endpoint_models(memo_key, {})
+    return _remember_endpoint_models(memo_key, {}, started_at=started_at)
 
 
 @model_metadata_http.offline_skip()

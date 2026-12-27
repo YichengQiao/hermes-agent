@@ -6,6 +6,7 @@ Probes run inside requests (a new session resolves its context window through th
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -25,6 +26,11 @@ class _Trickle(BaseHTTPRequestHandler):
         self._trickle(self.server.status)
 
     def do_GET(self):
+        if self.path == "/api/tags":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"models": []}')
+            return
         self._trickle(200)
 
     def _trickle(self, status):
@@ -54,6 +60,13 @@ def trickling_endpoint(monkeypatch):
     server.stop.set()
     server.shutdown()
     server.server_close()
+
+
+def test_slow_successful_server_probe_still_reaches_ollama(trickling_endpoint):
+    url, _ = trickling_endpoint
+    started = time.monotonic()
+    assert mm.detect_local_server_type(url + "/v1") == "ollama"
+    assert time.monotonic() - started < 3.0
 
 
 def test_endpoint_models_probe_on_a_trickling_server_returns_within_the_deadline(trickling_endpoint, monkeypatch):
@@ -146,3 +159,34 @@ def test_lookups_at_the_same_time_share_one_model_list(monkeypatch):
         lookup.join(30)
     assert [r["m"]["context_length"] for r in results] == [8192] * 3
     assert asked == [("/v1/models", "a")]
+
+
+def test_stalled_router_probe_cannot_hold_or_replace_a_newer_model_list(monkeypatch):
+    """A router can still be probing its children when the next lookup needs the catalog."""
+    started, release = threading.Event(), threading.Event()
+    url = "http://127.0.0.1:38971/v1"
+    monkeypatch.setattr(http, "TOTAL_DEADLINE_S", 0.5)
+    monkeypatch.setattr(mm, "detect_local_server_type", lambda *a, **kw: None)
+
+    def answer(path, key):
+        model = {"id": "m", "context_length": 8192}
+        if not started.is_set():
+            model.update(owned_by="llamacpp", context_length=4096)
+        return {"data": [model]}
+
+    def stalled(*args):
+        started.set()
+        release.wait(10)
+
+    _serve(monkeypatch, answer)
+    monkeypatch.setattr(mm, "_apply_llamacpp_props", stalled)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(mm.fetch_endpoint_model_metadata, url)
+        try:
+            assert started.wait(5)
+            second = pool.submit(mm.fetch_endpoint_model_metadata, url)
+            assert second.result(timeout=4)["m"]["context_length"] == 8192
+        finally:
+            release.set()
+        first.result(timeout=5)
+    assert mm.fetch_endpoint_model_metadata(url)["m"]["context_length"] == 8192

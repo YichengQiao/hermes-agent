@@ -143,6 +143,11 @@ def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
             response.close()
 
 
+def probe_server_type(client, url: str):
+    """Bound a successful detection response too: a socket timeout only limits each read."""
+    return _bounded_probe(lambda: client.get(url), url)
+
+
 def post_json(url: str, body: dict, *, headers, timeout, verify):
     """Ollama metadata probe. Do not follow redirects or download a rejected probe's body."""
     import httpx

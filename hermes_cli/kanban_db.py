@@ -3498,32 +3498,31 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
-    """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
-    now = int(time.time())
+class BlockEventMismatch(ValueError):
+    """The observed block no longer owns this card's hold."""
+
+
+def unblock_task(conn: sqlite3.Connection, task_id: str, *, expected_block_event_id: int | None = None,
+                 comment: tuple[str, str] | None = None) -> bool:
+    """Resume a blocked or scheduled card. A stale block event raises before any write."""
     with write_txn(conn):
-        resume_status = (
-            _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
-            else "ready"
-        )
-        _reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
-            note="invariant recovery on unblock",
-        )
-        # Re-gate on parent completion before restoring the source phase.
-        landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
+        blocked = _task_status(conn, task_id) == "blocked"
+        if expected_block_event_id is not None:
+            # Notes do not supersede a block. A release or a breaker park does, even when
+            # there is no newer event literally named 'blocked'.
+            event = conn.execute(
+                "SELECT id, kind FROM task_events WHERE task_id = ? AND kind IN "
+                "('blocked', 'unblocked', 'gave_up', 'scheduled', 'status', 'block_loop_detected') "
+                "ORDER BY id DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            if not blocked or not event or event["kind"] != "blocked" or event["id"] != expected_block_event_id:
+                raise BlockEventMismatch(f"cannot unblock {task_id}: block event {expected_block_event_id} is not current")
+        resume_status = _resume_status_from_events(conn, task_id) if blocked else "ready"
+        _reclaim_dangling_run(conn, task_id, statuses=("blocked", "scheduled"), now=int(time.time()),
+                              note="invariant recovery on unblock")
+        landing = _landing_status_after_parents(conn, task_id)
+        new_status = resume_status if landing == "ready" else landing
+        # Reset the retry budget but keep block_kind and block_recurrences for the unblock loop breaker.
         cur = conn.execute(
             "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL "
@@ -3531,14 +3530,10 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
+        if comment is not None:
+            add_comment(conn, task_id, *comment)
+        payload = {"status": new_status, "resume_status": resume_status} if new_status != "ready" else None
+        _append_event(conn, task_id, "unblocked", payload)
         return True
 
 

@@ -321,3 +321,54 @@ def test_schedule_bogus_until_exits_nonzero(kanban_home, capsys):
     assert "unparseable until" in capsys.readouterr().err
     with kbc.connect() as conn:
         assert kb.get_task(conn, tid).status == "ready"
+
+
+@pytest.mark.parametrize("replace", ["reblock", "classify"])
+def test_conditional_unblock_keeps_a_newer_block_with_the_same_reason(kanban_home, capsys, replace):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="wait", assignee="ops")
+        assert kb.block_task(conn, tid, reason="wait", kind="transient" if replace == "reblock" else None)
+        assert _kanban(["show", tid, "--json"]) == 0
+        observed = json.loads(capsys.readouterr().out)["events"][-1]
+        assert observed["kind"] == "blocked"
+        with kbc.connect_closing() as other:
+            if replace == "reblock":
+                assert kb.unblock_task(other, tid)
+            assert kb.block_task(other, tid, reason="wait", kind="needs_input")
+        task, events = kb.get_task(conn, tid), kb.list_events(conn, tid)
+        assert task.status == "blocked" and task.block_kind == "needs_input"
+        args = ["unblock", tid, "--reason", "capacity restored", "--if-block-event-id"]
+        assert _kanban([*args, str(observed["id"])]) == 1
+        assert "block event" in capsys.readouterr().err
+        assert kb.get_task(conn, tid) == task
+        assert kb.list_events(conn, tid) == events
+        assert not kb.list_comments(conn, tid)
+
+        # A note on the same block does not replace it.
+        kb.add_comment(conn, tid, "owner", "approved")
+        assert _kanban([*args, str(events[-1].id)]) == 0
+        assert kb.get_task(conn, tid).status == "ready"
+        assert kb.list_comments(conn, tid)[-1].body == "UNBLOCK: capacity restored"
+        assert [e.kind for e in kb.list_events(conn, tid)[-2:]] == ["commented", "unblocked"]
+
+
+def test_block_event_cannot_release_another_card_or_a_later_schedule(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid, other = [kb.create_task(conn, title=t, initial_status="blocked") for t in ("one", "two")]
+        event_id = kb.list_events(conn, tid)[-1].id
+        with pytest.raises(kb.BlockEventMismatch):
+            kb.unblock_task(conn, other, expected_block_event_id=event_id)
+        assert kb.schedule_task(conn, tid, reason="wait until Monday")
+        with pytest.raises(kb.BlockEventMismatch):
+            kb.unblock_task(conn, tid, expected_block_event_id=event_id)
+        assert kb.get_task(conn, tid).status == "scheduled"
+        assert kb.get_task(conn, other).status == "blocked"
+        assert _kanban(["unblock", tid, other]) == 0
+
+
+def test_conditional_unblock_rejects_multiple_ids_before_any_write(kanban_home):
+    with kbc.connect_closing() as conn:
+        ids = [kb.create_task(conn, title=t, initial_status="blocked") for t in ("one", "two")]
+        event_id = kb.list_events(conn, ids[0])[-1].id
+        assert _kanban(["unblock", *ids, "--if-block-event-id", str(event_id)]) != 0
+        assert all(kb.get_task(conn, tid).status == "blocked" for tid in ids)

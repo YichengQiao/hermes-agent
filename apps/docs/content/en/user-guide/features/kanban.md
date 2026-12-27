@@ -431,6 +431,21 @@ hermes kanban unblock  t_abc t_def
 hermes kanban block    t_abc "need input" --ids t_def t_hij
 ```
 
+### Release only the block you observed
+
+If automation owns a temporary hold, read `hermes kanban show t_abc --json`
+and save the `id` of the `blocked` event that established the hold. Pass that
+ID back on the same board when the hold expires.
+
+```bash
+hermes kanban unblock t_abc --if-block-event-id 12345 --reason "capacity restored"
+```
+
+This form takes one task. A replaced block, a scheduled park or a stale ID
+causes a nonzero exit without posting the reason or changing the card.
+A comment alone leaves the block current. On a mismatch, check who owns the
+new hold before retrying. Omit the flag for an unconditional or bulk unblock.
+
 :::note[Where an unblocked task lands]
 `unblock` restores the safe source phase: **`review`** for reviewer-origin work
 whose parents are complete, **`ready`** for implementation work whose parents

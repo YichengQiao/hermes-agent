@@ -131,6 +131,41 @@ def test_catalog_name_installs_pinned_sha_with_sidecar_then_update_repins(world,
     assert _head(world["plugins_dir"] / "cat-plugin") == world["sha2"]
 
 
+@pytest.mark.parametrize("position", ["current", "parked", "detached"])
+def test_unattended_repin_keeps_local_commits_even_with_a_clean_worktree(world, position):
+    from hermes_cli.plugins_auto_update import apply_unattended
+
+    target, _, name = cat.install_catalog_entry(pc_cat.get_live_catalog_entry("cat-plugin"), force=False)
+    if position != "detached":
+        sp.run(["git", "checkout", "-qb", "local-carry"], cwd=target, check=True)
+    (target / "notes.md").write_text("local edits", encoding="utf-8")
+    sp.run(["git", "add", "notes.md"], cwd=target, check=True)
+    sp.run(["git", "commit", "-qm", "local docs"], cwd=target, check=True, env=_GIT_ENV)
+    carry = _head(target)
+    if position == "parked":
+        sp.run(["git", "checkout", "-q", "--detach", world["sha1"]], cwd=target, check=True)
+    before = _head(target)
+    record = pc._read_install_metadata()
+    world["state"]["pin"] = world["sha2"]
+
+    if position == "detached":
+        with pytest.raises(pc.PluginOperationError, match="local commit"):
+            apply_unattended(name)
+    else:
+        result = pc.dashboard_update_user_plugin(name, unattended=True)
+        assert not result["ok"] and "local commit" in result["error"], result
+        assert sp.check_output(["git", "rev-parse", "refs/heads/local-carry"], cwd=target, text=True).strip() == carry
+    assert _head(target) == before
+    assert pc._read_install_metadata() == record
+
+
+def test_unattended_repin_moves_an_unmodified_catalog_checkout(world):
+    target, _, name = cat.install_catalog_entry(pc_cat.get_live_catalog_entry("cat-plugin"), force=False)
+    world["state"]["pin"] = world["sha2"]
+    assert pc.dashboard_update_user_plugin(name, unattended=True)["ok"]
+    assert _head(target) == world["sha2"]
+
+
 def test_catalog_repin_does_not_start_git_auto_maintenance(world, tmp_path, monkeypatch):
     entry = pc_cat.get_live_catalog_entry("cat-plugin")
     assert entry is not None

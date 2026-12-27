@@ -8,6 +8,7 @@ Sibling of :mod:`hermes_cli.plugins_cmd` (the facade is imported late, never at 
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -81,6 +82,38 @@ def held_with_ref(record: Any) -> bool:
     return link is not None and not link["pin"]
 
 
+def _check_catalog_history(target: Path) -> None:
+    """A catalog re-pin replaces the checkout. A clean worktree can still have local commits."""
+    if not (target / ".git").exists():
+        return
+    from hermes_cli.plugins_cmd_catalog import catalog_install_record
+
+    sidecar = catalog_install_record(target, linked=True)
+    if not sidecar:
+        return
+    pc = _pc()
+    git = pc._resolve_git_executable()
+    installed = str(sidecar.get("sha") or "")
+    error = f"Cannot check for local commits in '{target.name}'. Automatic update skipped."
+    if not git or not pc._EXACT_COMMIT_RE.fullmatch(installed):
+        raise pc.PluginOperationError(error)
+    # The installer fetches the exact commit into a shallow clone. It need not be reachable
+    # from origin's tracking refs. Check parked branches as well as a possibly detached HEAD.
+    try:
+        result = pc._run_plugin_git(
+            git, target, "rev-list", "--max-count=1", "HEAD", "--branches", "--not", installed,
+            "--remotes=origin", "--", timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise pc.PluginOperationError(error) from exc
+    if result.returncode:
+        raise pc.PluginOperationError(error)
+    if result.stdout.strip():
+        raise pc.PluginOperationError(
+            f"Updating '{target.name}' would replace a checkout with local commits. "
+            "Back up your branches and any detached commits before updating manually.")
+
+
 def unattended_gate(name: str, target: Path):
     """The unattended-update policy, checked under the plugin's update lock: raise :class:`HeldWithRef`
     when the CURRENT install record is held (an ``install --ref`` that finished during the check), else
@@ -91,6 +124,7 @@ def unattended_gate(name: str, target: Path):
     pc = _pc()
     if held_with_ref(pc._read_install_metadata().get(target.name)):
         raise HeldWithRef(HELD_WITH_REF.format(name=name))
+    _check_catalog_history(target)
     installed = plugin_surface(pc._read_manifest(target), target)
 
     def gate(manifest: dict, tree: Path) -> None:

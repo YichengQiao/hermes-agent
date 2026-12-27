@@ -246,6 +246,21 @@ class TestDispatcherBackedMutations:
         assert goal["last_verdict"] in {"blocked", "continue", "done", "skipped", "wait"}  # Desktop's GOAL_VERDICTS
         assert goal["status"] == "paused" and goal["paused_reason"].startswith("waiting on you: ")
 
+    def test_external_goal_pause_does_not_raise_the_desktop_needs_you_badge(self, server, session):
+        from hermes_cli.goals import GoalManager
+
+        sid, key, _ = session
+        mgr = GoalManager(key)
+        mgr.set("Verify availability")
+        reason = "Check the coordinator agent's result in the shared record"
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("needs_external", reason, False, None, False)):
+            mgr.evaluate_after_turn("Only the coordinator's check is pending.")
+
+        goal = _control(server, sid)["goal"]
+        assert goal["status"] == "paused" and goal["last_verdict"] == "blocked"
+        assert reason in goal["paused_reason"] and not goal["paused_reason"].startswith("waiting on you:")
+        assert "wait_barrier" not in goal
+
     def test_goal_pause_resume_clear_mutate_real_persisted_state(self, server, session):
         sid, key, _ = session
         _save_goal(key, status="active", turns_used=8)

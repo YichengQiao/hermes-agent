@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_cli._subprocess_compat import noninteractive_git_env
-from hermes_cli.goals import rotation
+from hermes_cli.goals import blockers, rotation
+from hermes_cli.goals.blockers import NEEDS_USER_HINT, NEEDS_USER_PAUSE_PREFIX
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_time import safe_strftime
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
@@ -153,12 +154,8 @@ _JUDGE_POLICY = (
     "BLOCKED — the goal cannot be satisfied as stated: the response explains "
     "it is genuinely unachievable (impossible, out of scope, no valid path to "
     "the deliverable), or refuses to fabricate a deliverable that cannot exist.\n"
-    "NEEDS_USER — the user must answer, decide, give permission or provide input. "
-    "Use this for ANY approval or stop condition, mixed blockers, or an uncertain blocker type.\n"
-    "NEEDS_EXTERNAL — the only blocker is a change the agent can independently "
-    "verify with a read-only tool (e.g. a sign-in or missing file). Never use "
-    "for a decision, permission or consent. Describe the check in the reason.\n"
-    "When the block is an error the agent hit (an HTTP status, an API, "
+    + blockers.JUDGE_BLOCKER_POLICY
+    + "When the block is an error the agent hit (an HTTP status, an API, "
     "sign-in or token failure), quote the error text verbatim in the reason "
     "and attribute it only to a provider, service or credential the response "
     "itself names. Never infer one the response does not name — an unnamed "
@@ -204,7 +201,7 @@ JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     "met' or 'implying it was done' — require specific evidence (a "
     "file contents excerpt, an output line, a command result). If "
     "ANY criterion lacks specific evidence in the response, the goal "
-    "is NOT done — return CONTINUE.\n\n"
+    "is NOT done. Apply the blocker rules before choosing CONTINUE.\n\n"
     "Is the goal AND every additional criterion satisfied?"
 )
 
@@ -224,6 +221,7 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "- If the response explains the work is genuinely unachievable, the goal "
     "is NOT done — return BLOCKED; if it hits the stated Stop condition or "
     "otherwise needs the user to act or answer, return NEEDS_USER (with the reason).\n"
+    "- For an independently verifiable dependency, apply the NEEDS_EXTERNAL rule.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
     "Is the goal satisfied per its completion contract — done, blocked, needs_user, needs_external, continue, or wait?"
 )
@@ -589,7 +587,7 @@ class GoalState:
             max_turns=int(data.get("max_turns") or DEFAULT_MAX_TURNS),
             last_verdict=data.get("last_verdict"),
             last_reason=data.get("last_reason"),
-            paused_reason=data.get("paused_reason"),
+            paused_reason=blockers.restored_reason(data),
             resumed_at=float(data.get("resumed_at") or 0),
             edited_round_key=str(data.get("edited_round_key") or ""),
             blocker_since=float(data.get("blocker_since") or 0),
@@ -1182,8 +1180,6 @@ GOAL_RESUME_HINT = "/goal resume to continue"
 BUDGET_PAUSE_PREFIX = "turn budget exhausted"
 # A judge pause records why in paused_reason; Desktop's goal badge keys on both (goal-display-state.ts).
 UNACHIEVABLE_PAUSE_PREFIX = "judged unachievable: "
-NEEDS_USER_PAUSE_PREFIX = "waiting on you: "
-NEEDS_USER_HINT = "waiting on you — resumes when you reply that it is done, or /goal resume"
 BLOCKED_VERDICTS = frozenset({"blocked", "needs_user", "needs_external"})
 # Idle verify-turn delays after a needs_external pause and after each failed automatic check; past the
 # last, it holds. Surfaces without an idle tick count reply checks instead.
@@ -1238,9 +1234,9 @@ class GoalManager:
         return self._state is not None and self._state.status in {"active", "paused"}
 
     def awaiting_user(self) -> bool:
-        """Paused by a needs-user verdict whose blocker checks are not used up (those resume by themselves)."""
+        """A checkable pause. Both kinds accept replies, only external ones allow idle checks."""
         s = self._state
-        return s is not None and s.status == "paused" and (s.paused_reason or "").startswith(NEEDS_USER_PAUSE_PREFIX)
+        return s is not None and s.status == "paused" and (s.paused_reason or "").startswith(blockers.CHECKABLE_PAUSES)
 
     def judges_after_turn(self) -> bool:
         """Every surface's post-turn hook runs ``evaluate_after_turn`` when this holds."""
@@ -1276,7 +1272,8 @@ class GoalManager:
             return f"⊙ Goal (active, {meta}): {s.goal}"
         if s.status == "paused":
             if self.awaiting_user():
-                return f"⏸ Goal ({NEEDS_USER_HINT}, {meta} — {(s.paused_reason or '')[len(NEEDS_USER_PAUSE_PREFIX):]}): {s.goal}"
+                hint = "waiting for evidence" if s.last_verdict == "needs_external" else NEEDS_USER_HINT
+                return f"⏸ Goal ({hint}, {meta} — {blockers.blocker_text(s.paused_reason)}): {s.goal}"
             # Nothing else restarts this pause: name the way out ahead of the (often long,
             # width-truncated) reason, or a judge pause reads as permanent.
             extra = f" — {s.paused_reason}" if s.paused_reason else ""
@@ -1321,7 +1318,7 @@ class GoalManager:
             return
         self._state.status = "paused"
         self._state.paused_reason = reason
-        self._save(new_blocker=reason.startswith(NEEDS_USER_PAUSE_PREFIX))
+        self._save(new_blocker=reason.startswith(blockers.CHECKABLE_PAUSES))
 
     def _pause_decision(self, paused_reason: str, verdict: str, reason: str, message: str) -> dict[str, Any]:
         self._pause_state(paused_reason)
@@ -1729,7 +1726,7 @@ class GoalManager:
             return _decision(state.status if state else None, False, None, "inactive", "no blocker check due", "")
         if count_active_delegations(self.session_id):
             return _decision("paused", False, None, "subagents", "waiting for results", "")
-        blocker = (state.paused_reason or "")[len(NEEDS_USER_PAUSE_PREFIX):]
+        blocker = blockers.blocker_text(state.paused_reason)
         if state.blocker_verify_pending:
             return self._blocker_miss(state, blocker, "the verify turn never reported")
         if state.turns_used >= state.max_turns:
@@ -1749,7 +1746,7 @@ class GoalManager:
                 or state.last_verdict != "needs_external" or state.next_blocker_check_at != verify_at):
             return _decision(state.status if state else None, False, None, "inactive", "no verify turn pending", "")
         state.blocker_verify_pending = False
-        return self._blocker_miss(state, (state.paused_reason or "")[len(NEEDS_USER_PAUSE_PREFIX):],
+        return self._blocker_miss(state, blockers.blocker_text(state.paused_reason),
                                   "the verify turn did not finish")
 
     def _blocker_miss(self, state: GoalState, blocker: str, reason: str) -> dict[str, Any]:
@@ -1760,11 +1757,11 @@ class GoalManager:
             state.next_blocker_check_at = 0.0
             return self._pause_decision(
                 f"still blocked after {state.blocker_checks} checks: {blocker}", "needs_user", reason,
-                f"⏸ Still waiting on you after {state.blocker_checks} checks — the goal holds until /goal resume.")
+                f"⏸ Still blocked after {state.blocker_checks} checks — the goal holds until /goal resume.")
         if state.last_verdict == "needs_external":
             state.next_blocker_check_at = time.time() + BLOCKER_RECHECK_DELAYS[state.blocker_checks]
         self._save()
-        return _decision("paused", False, None, "needs_user", reason, "")
+        return _decision("paused", False, None, blockers.pending_verdict(state.last_verdict), reason, "")
 
     def check_blocker(self, last_response: str = "", *, user_message: str = "", verify_at: float = 0.0,
                       count_miss: bool = True) -> dict[str, Any]:
@@ -1777,7 +1774,7 @@ class GoalManager:
         state = self._state
         if state is None or not self.awaiting_user():
             return _decision(state.status if state else None, False, None, "inactive", "not waiting on the user", "")
-        blocker = (state.paused_reason or "")[len(NEEDS_USER_PAUSE_PREFIX):]
+        blocker = blockers.blocker_text(state.paused_reason)
         verify = (state.last_verdict == "needs_external" and state.blocker_verify_pending
                   and state.next_blocker_check_at > 0 and verify_at == state.next_blocker_check_at)
         if verify_at and not verify:
@@ -1786,19 +1783,20 @@ class GoalManager:
             criterion = "A read-only tool check proves this external condition. No user replied; never infer approval"
             evidence = f"External check report:\n{last_response}"
         elif isinstance(user_message, str) and user_message.strip():
-            criterion = "This user's reply explicitly resolves the blocker. Never infer an answer or permission"
+            criterion = ("This user's reply explicitly resolves the blocker. A status question alone does not. "
+                         "Never infer an answer or permission")
             evidence = f"User's reply:\n{user_message}"
             # A missing middle or trailing correction could reverse an apparent yes.
             if len(evidence) > _JUDGE_RESPONSE_SNIPPET_CHARS:
-                return _decision("paused", False, None, "needs_user", blocker,
+                return _decision("paused", False, None, blockers.pending_verdict(state.last_verdict), blocker,
                                  "Goal still paused. Send a short answer or use /goal resume.")
         else:
-            return _decision("paused", False, None, "needs_user", blocker, "")
+            return _decision("paused", False, None, blockers.pending_verdict(state.last_verdict), blocker, "")
         snapshot = _identity(state)
         verdict, reason, *_ = judge_goal(
             f"Evaluate ONLY this prerequisite: {criterion}: {blocker}\n"
             "Return done if the prerequisite alone is satisfied, even if the underlying work is unfinished. "
-            "Otherwise return needs_user. Do not assess the whole project.", evidence)
+            f"Otherwise return {blockers.pending_verdict(state.last_verdict)}. Do not assess the whole project.", evidence)
         found = rotation.locate(_get_session_db(), self.session_id, _meta_key,
                                 rotation.matches_snapshot(GoalState.from_json, snapshot))
         if found is None:
@@ -1830,7 +1828,7 @@ class GoalManager:
         if verify or count_miss:
             return self._blocker_miss(state, blocker, reason)
         self._save()
-        return _decision("paused", False, None, "needs_user", reason, "")
+        return _decision("paused", False, None, blockers.pending_verdict(state.last_verdict), reason, "")
 
     def evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,
@@ -1900,11 +1898,8 @@ class GoalManager:
         if verdict in {"needs_user", "needs_external"}:
             state.blocker_checks, state.blocker_verify_pending = 0, False
             state.next_blocker_check_at = time.time() + BLOCKER_RECHECK_DELAYS[0] if verdict == "needs_external" else 0.0
-            return self._pause_decision(
-                f"{NEEDS_USER_PAUSE_PREFIX}{reason}", verdict, reason,
-                f"⏸ Goal waiting on you — paused: {reason} Reply once it's done and I'll check and resume, "
-                "or /goal resume.",
-            )
+            pause_reason, message = blockers.pause_details(verdict, reason)
+            return self._pause_decision(pause_reason, verdict, reason, message)
         if verdict == "blocked":
             return self._pause_decision(
                 f"{UNACHIEVABLE_PAUSE_PREFIX}{reason}", "blocked", reason,

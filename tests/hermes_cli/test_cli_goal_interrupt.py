@@ -146,4 +146,4 @@ class TestBlockerVerifyTurnEnds:
         from hermes_cli.goals import GoalManager
         state = GoalManager(session_id=sid).state
         assert not state.blocker_verify_pending and state.blocker_checks == 1
-        assert state.next_blocker_check_at > 0 and state.paused_reason.startswith("waiting on you: ")
+        assert state.next_blocker_check_at > 0 and state.paused_reason == "waiting for evidence: sign in"

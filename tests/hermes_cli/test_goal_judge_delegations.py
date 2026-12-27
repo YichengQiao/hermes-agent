@@ -5,6 +5,7 @@ nothing to dispatch"; each bought a status recap (19 API calls, ~$4.9). A judge 
 lowered the odds. Now the manager itself holds the goal (no judge call, no turn counted) while the
 session owes a subagent result, and the turn that delivers the last result resumes it.
 """
+import json
 from unittest.mock import patch
 
 from hermes_cli.goals import manager as goals
@@ -87,3 +88,61 @@ def test_a_delegation_wait_lifts_when_a_batch_returns_not_only_when_the_timer_ru
     with patch.object(goals, "count_active_delegations", return_value=0):
         assert mgr.is_waiting() is True
     goals._DB_CACHE.clear()
+
+
+def test_shared_record_wait_survives_restart_and_status_question(tmp_path, monkeypatch):
+    """A coordinator in another session has no local delegation handle (#177419)."""
+    _hold_home(tmp_path, monkeypatch)
+    mgr = goals.GoalManager(session_id="shared-record")
+    mgr.set("Publish a verified inventory")
+    reason = "Read the coordinator agent's availability result in work record 18"
+    report = "The coordinator agent owns the lookup. Its result will appear in work record 18."
+    with patch("agent.auxiliary_client.call_llm") as client:
+        client.return_value.choices[0].message.content = json.dumps({"verdict": "needs_external", "reason": reason})
+        decision = mgr.evaluate_after_turn(report)
+    policy, evidence = client.call_args.kwargs["messages"]
+    assert "shared record" in policy["content"] and report in evidence["content"]
+
+    assert not decision["should_continue"] and decision["verdict"] == "needs_external"
+    assert "waiting on you" not in decision["message"]
+    mgr = goals.GoalManager(session_id="shared-record")
+    assert reason in mgr.status_line() and "waiting on you" not in mgr.status_line()
+    assert mgr.state.blocker_seq is not None
+    deadline = mgr.state.next_blocker_check_at
+    assert deadline > 0 and mgr.state.turns_used == 1
+
+    # A question about the control cannot supply the evidence. The agent's reply
+    # to that question isn't a read-only verification turn either.
+    with patch.object(goals, "judge_goal", return_value=("needs_user", "no result yet", False, None, False)) as judge:
+        decision = mgr.evaluate_after_turn("It is ready.", user_message="Why is Resume visible?", count_reply_misses=False)
+    assert "Why is Resume visible?" in judge.call_args.args[1] and "It is ready" not in judge.call_args.args[1]
+    assert decision["verdict"] == "needs_external" and not decision["should_continue"]
+    assert mgr.state.next_blocker_check_at == deadline and mgr.state.blocker_checks == 0
+
+    mgr.state.next_blocker_check_at = 1.0
+    probe = mgr.start_blocker_verify()
+    assert probe["should_continue"] and reason in probe["continuation_prompt"]
+    assert "read-only" in probe["continuation_prompt"]
+    with patch.object(goals, "judge_goal", return_value=("done", "record posted", False, None, False)):
+        result = mgr.evaluate_after_turn("Record 18 confirms availability.", verify_at=mgr.state.next_blocker_check_at)
+    assert result["should_continue"] and mgr.state.turns_used == 2
+
+
+def test_legacy_external_wait_and_ambiguous_approval_stay_distinct(tmp_path, monkeypatch):
+    _hold_home(tmp_path, monkeypatch)
+    mgr = goals.GoalManager(session_id="legacy-record")
+    mgr.set("Collect results after approval")
+    reason = "The coordinator agent needs permission to publish"
+    with patch.object(goals, "judge_goal", return_value=("needs_user", reason, False, None, False)):
+        decision = mgr.evaluate_after_turn("The coordinator agent is waiting for approval.")
+    assert "waiting on you" in decision["message"] and not mgr.state.next_blocker_check_at
+    assert not mgr.start_blocker_verify()["should_continue"]
+
+    # Older versions used the human prefix even with an external verdict.
+    mgr.state.last_verdict = "needs_external"
+    mgr.state.paused_reason = "waiting on you: check work record 18"
+    mgr.state.next_blocker_check_at = 1.0
+    goals.save_goal(mgr.session_id, mgr.state)
+    restored = goals.GoalManager(session_id=mgr.session_id)
+    assert "waiting on you" not in restored.status_line()
+    assert restored.start_blocker_verify()["reason"] == "check work record 18"

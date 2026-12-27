@@ -373,16 +373,26 @@ model:
         ("https://open.bigmodel.cn/api/anthropic", "https://open.bigmodel.cn/api/coding/paas/v4"),
         ("https://api.z.ai/api/coding/paas/v4", "https://api.z.ai/api/coding/paas/v4"),
     ])
-    @pytest.mark.parametrize("main_model", ["glm-5", "glm-5.3-flash"])
+    @pytest.mark.parametrize("main_model,expected_model", [
+        ("glm-5", "glm-5.3-flash"),
+        ("glm-unknown", "glm-5.3-flash"),
+        ("glm-5.3-flash", "glm-5.3-flash"),
+        ("glm-5.4", "glm-5.4"),
+    ])
     def test_zai_anthropic_wire_main_session_keeps_openai_vision_endpoint(
-        self, isolated_home, monkeypatch, rt_base, expected_url, main_model
+        self, isolated_home, monkeypatch, rt_base, expected_url, main_model, expected_model
     ):
         _write_config(isolated_home, "model:\n  provider: zai\n  default: glm-5\n")
         monkeypatch.setenv("GLM_API_KEY", "sk-zai-test")
-        _seed_models_dev(monkeypatch, {"zai": {"id": "zai", "models": {"glm-5.3-flash": {
-            "id": "glm-5.3-flash", "attachment": True,
-            "modalities": {"input": ["text", "image"], "output": ["text"]},
-        }}}})
+        models = {
+            name: {"id": name, "modalities": {"input": inputs, "output": ["text"]}}
+            for name, inputs in {
+                "glm-5": ["text"],
+                "glm-5.3-flash": ["text", "image"],
+                "glm-5.4": ["text", "image", "video"],
+            }.items()
+        }
+        _seed_models_dev(monkeypatch, {"zai": {"id": "zai", "models": models}})
         _fresh_modules()
 
         from agent.auxiliary_client import resolve_vision_provider_client
@@ -390,7 +400,7 @@ model:
             "provider": "zai", "model": main_model, "base_url": rt_base,
             "api_key": "sk-zai-test", "api_mode": "anthropic_messages" if "anthropic" in rt_base else "chat_completions",
         })
-        assert (prov, model) == ("zai", "glm-5.3-flash")
+        assert (prov, model) == ("zai", expected_model)
         assert type(client).__name__ == "OpenAI"
         assert str(getattr(client, "base_url", "")).rstrip("/") == expected_url
 

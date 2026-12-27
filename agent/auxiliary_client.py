@@ -845,11 +845,8 @@ def _task_prefers_fast_model(task: Optional[str]) -> bool:
         _get_auxiliary_task_config(task).get("prefer_fast_model"), default=False)
 
 
-# Dedicated vision models for direct providers whose main chat model differs. zai: glm-5.3-flash
-# is the only image-capable GLM id served on every Z.AI surface (pay-as-you-go and Coding Plan,
-# global and CN); the former glm-5v-turbo pin 404s / 1211 "Unknown Model" on the coding endpoints
-# (#111429). ZaiProfile has no default_vision_model(), so dropping the pin would route vision to
-# the user's text-only chat model and skip Z.AI entirely.
+# Z.AI falls back to glm-5.3-flash when the main model cannot be confirmed to accept images.
+# It works on both pay-as-you-go and Coding Plan endpoints, where glm-5v-turbo can fail (#111429).
 _PROVIDER_VISION_MODELS: dict[str, str] = {"xiaomi": "mimo-v2.5", "zai": "glm-5.3-flash"}
 
 
@@ -5247,18 +5244,18 @@ def get_text_auxiliary_client(task: str = "", *, main_runtime: Optional[dict[str
 _VISION_AUTO_PROVIDER_ORDER = ("openrouter", "nous", "deepinfra")
 
 
-def _main_model_supports_vision(provider: str, model: Optional[str]) -> bool:
-    """True when ``provider``/``model`` is known to accept image input; unknown capability → True (attempt the call)."""
+def _main_model_supports_vision(provider: str, model: Optional[str], *, assume_if_unknown: bool = True) -> bool:
+    """Try unknown models unless choosing between one and a known vision fallback."""
     try:
         from agent.image_routing import _lookup_supports_vision
         from hermes_cli.config import load_config_readonly
     except ImportError:
-        return True
+        return assume_if_unknown
     try:
         supports = _lookup_supports_vision(provider, model, load_config_readonly())
     except Exception:  # pragma: no cover - defensive
-        return True
-    return True if supports is None else bool(supports)
+        return assume_if_unknown
+    return assume_if_unknown if supports is None else bool(supports)
 
 
 def _normalize_vision_provider(provider: Optional[str]) -> str:
@@ -5346,7 +5343,10 @@ def _vision_main_provider_client(
     if main_provider in _PROVIDERS_WITHOUT_VISION:
         logger.debug("Vision auto-detect: skipping main provider %s (no vision support) — falling through to aggregator chain", main_provider)
         return None, None
-    if not _main_model_supports_vision(main_provider, vision_model):
+    if (main_provider == "zai" and main_model and main_model != vision_model and not resolved_model
+            and _main_model_supports_vision(main_provider, main_model, assume_if_unknown=False)):
+        vision_model = main_model
+    elif not _main_model_supports_vision(main_provider, vision_model):
         # Known text-only model. Log only the provider name (CodeQL clear-text-logging FPs).
         logger.debug(
             "Vision auto-detect: skipping main provider %s (reports no vision capability) — falling through to aggregator chain",

@@ -24,7 +24,7 @@ def _mismatch(supported):
 
 
 @pytest.mark.parametrize("mode", ["auto", "modern"])
-@pytest.mark.parametrize("supported", [["2099-01-01"], None], ids=["disjoint", "malformed"])
+@pytest.mark.parametrize("supported", [["2099-01-01"], None, [{}]], ids=["disjoint", "malformed", "nested"])
 def test_discovery_version_error_reaches_the_caller(mode, supported):
     error = _mismatch(supported)
     session = ClientSession(dispatcher=MagicMock())
@@ -36,6 +36,21 @@ def test_discovery_version_error_reaches_the_caller(mode, supported):
 
     assert caught.value is error
     session.initialize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["auto", "modern"])
+@pytest.mark.parametrize("retry", [False, True])
+def test_discovery_offering_a_handshake_version_can_initialize(mode, retry):
+    replies = [_mismatch(["2099-01-01", "2025-11-25"])]
+    if retry:
+        replies.insert(0, _mismatch([LATEST_MODERN_VERSION]))
+    session = ClientSession(dispatcher=MagicMock())
+    session.send_discover = AsyncMock(side_effect=replies)
+    session.initialize = AsyncMock()
+
+    assert _negotiate(session, mode) is session.initialize.return_value
+    assert session.send_discover.await_count == len(replies)
+    session.initialize.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize("retry_succeeds", [True, False])

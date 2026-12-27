@@ -1050,12 +1050,17 @@ class MCPServerTask:
         try:
             return await call("discover")
         except Exception as exc:
-            # A version rejection identifies a modern peer. The SDK has already
-            # tried any mutual version, so initialize would mask the discovery error.
-            if _errors._jsonrpc_matches(_unwrap_exception_group(exc), (-32022,), ()):
-                raise
             if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
                 raise
+            root = _unwrap_exception_group(exc)
+            if _errors._jsonrpc_matches(root, (-32022,), ()):
+                # discover() only retries modern versions. The last rejection
+                # can still advertise a version reachable through initialize.
+                from mcp.client.session import HANDSHAKE_PROTOCOL_VERSIONS  # health: allow PLC0415 -- optional SDK
+                data = getattr(getattr(root, "error", None), "data", None)
+                supported = data.get("supported") if isinstance(data, dict) else None
+                if not isinstance(supported, list) or not any(v in supported for v in HANDSHAKE_PROTOCOL_VERSIONS):
+                    raise
             logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
             try:
                 return await call("initialize")

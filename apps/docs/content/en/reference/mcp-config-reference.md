@@ -56,7 +56,7 @@ mcp_servers:
 | `enabled` | bool | both | Skip the server entirely when false |
 | `timeout` | number | both | Tool call timeout in seconds (default: `300`) |
 | `connect_timeout` | number | both | Initial connection timeout in seconds (default: `60`) |
-| `protocol` | string | both | `auto` (default) and `stateless` (aliases `modern`, `2026-07-28`) probe `server/discover` first and fall back to `initialize` for legacy peers. If discovery reports an unsupported protocol version (`-32022`), the SDK tries a shared version when available. A remaining version error reaches the caller without a legacy handshake. `legacy` (alias `handshake`) goes straight to `initialize`. |
+| `protocol` | string | both | `auto` (default) and `stateless` (aliases `modern`, `2026-07-28`) probe `server/discover` first and fall back to `initialize` for legacy peers. If discovery reports an unsupported protocol version (`-32022`), the SDK retries a shared modern version when available. Hermes tries `initialize` if the last rejection lists a compatible handshake version. Otherwise it returns that version error. `legacy` (alias `handshake`) goes straight to `initialize`. |
 | `supports_parallel_tool_calls` | bool | both | Allow tools from this server to run concurrently |
 | `single_instance` | bool | stdio | Only one live child may exist system-wide (single-writer datastore). A second context that finds the resource already held parks quietly (no timed self-probe) and revives on an explicit reconnect — see the MCP guide |
 | `skip_preflight` | bool | HTTP | Bypass the fail-fast content-type probe for valid Streamable HTTP endpoints whose HEAD/GET answers a non-MCP content type (default: `false`) |

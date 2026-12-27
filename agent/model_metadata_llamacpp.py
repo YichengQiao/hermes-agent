@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from itertools import pairwise
 from typing import Any, Optional
 from urllib.parse import quote
 
 from agent import model_metadata_http
+
+
+def llamacpp_output_budget(error_lower: str) -> Optional[int]:
+    """Use llama-server's measured split even when a proxy supplied the output reservation."""
+    match = re.search(
+        r'request exceeds the context window:\s*prompt \((\d+) tokens\)\s*\+\s*'
+        r'max tokens \(\d+\) exceeds the context \((\d+)\)', error_lower,
+    )
+    if not match:
+        return None
+    available = int(match.group(2)) - int(match.group(1))
+    return available if available > 0 else None  # A full prompt still needs compression.
 
 
 def _json_object(resp) -> dict:

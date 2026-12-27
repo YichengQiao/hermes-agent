@@ -22,7 +22,7 @@ from agent.model_metadata_cache import (
     _write_context_cache, locked_context_cache, parse_context_limit_from_error, validate_cached_context_length,
 )
 from agent.context_default_record import mark_context_defaulted, mark_context_unconfirmed, records_context_defaults
-from agent.model_metadata_llamacpp import _apply_llamacpp_props, llamacpp_context
+from agent.model_metadata_llamacpp import _apply_llamacpp_props, llamacpp_context, llamacpp_output_budget
 from agent.model_metadata_memo_bounds import MEMO_LOCK, bound_codex_caches, remember_endpoint_models as _remember_endpoint_models
 from agent.process_transport import is_local_server as _is_local_server
 from agent.model_metadata_auth import probe_api_key, probe_headers, probe_memo_key
@@ -1209,12 +1209,11 @@ _COMPLETION_SPLIT_RE = re.compile(
 
 
 def _completion_split_budget(error_lower: str) -> Optional[int]:
-    """window - measured prompt from the OpenAI-style parenthetical split, or None when the wording
-    is absent or the prompt alone fills the window (a genuine input overflow -> compress)."""
+    """Window minus measured prompt, or None if the prompt alone needs compression."""
     split = _COMPLETION_SPLIT_RE.search(error_lower)
     ctx = re.search(r'maximum context length is (\d+)', error_lower)
     if not split or not ctx:
-        return None
+        return llamacpp_output_budget(error_lower)
     available = int(ctx.group(1)) - int(split.group(1))
     return available if available >= 1 else None
 
@@ -1311,6 +1310,7 @@ _PARSEABLE_OUTPUT_CAP_SIGNALS = (
     ("max_tokens", "available_tokens"), ("max_tokens", "available tokens"),
     ("in the output", "maximum context length"),
     ("maximum context length", "requested", "output tokens"),
+    ("request exceeds the context window", "max tokens"),
     ("maximum context length", "in the completion"), ("maximum context length", "for the completion"),
     ("range of max_tokens should be",), ("exceeds model", "maximum output tokens"),
     ("output limit",), ("max_tokens", "maximum allowed number of output tokens"),
@@ -1335,8 +1335,7 @@ def is_output_cap_error(error_msg: str) -> bool:
     output-cap 400 misclassified as context overflow death-loops the compressor (same max_tokens, same
     rejection). Signal: talks about max_tokens as a cap/range/limit and NOT about an oversized input."""
     error_lower = error_msg.lower()
-    # The OpenAI-style split names neither max_tokens nor "output tokens" and ends with "reduce the
-    # length", so it fails both gates below; the measured prompt decides instead (#90607).
+    # A measured prompt split can identify an output cap even without a max_tokens field (#90607).
     if _completion_split_budget(error_lower) is not None:
         return True
     # An error that ALSO describes an oversized INPUT is a genuine overflow — compression can fix it.

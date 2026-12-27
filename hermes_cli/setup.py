@@ -413,7 +413,6 @@ def setup_model_provider(config: dict, *, quick: bool = False):
 
 def _apply_default_agent_settings(config: dict):
     """Apply recommended defaults for all agent settings without prompting."""
-    config.setdefault("agent", {})["max_turns"] = 150
     # config.yaml is authoritative for max_turns (the gateway bridges it into HERMES_MAX_ITERATIONS);
     # a stale .env entry silently shadowing it caused the 60-vs-500 bug, so drop it.
     remove_env_value("HERMES_MAX_ITERATIONS")
@@ -421,8 +420,35 @@ def _apply_default_agent_settings(config: dict):
     config["compression"]["threshold"] = 0.50
     save_config(config)
     print_success("Applied recommended defaults:")
-    _info("  Max iterations: 150", "  Compression threshold: 0.50",
+    _info("  Compression threshold: 0.50",
           "  Run `hermes setup agent` later to customize.")
+
+
+def _prompt_turn_limit(config: dict) -> None:
+    from hermes_cli.config import _UNLIMITED_SPELLINGS, resolve_turn_limit
+    from hermes_cli.config_turn_limit import turn_limit_label
+
+    current = turn_limit_label(resolve_turn_limit(cfg_get(config, "agent", "max_turns")))
+    _info("Maximum tool-calling iterations per conversation.",
+          f"Press Enter to keep {current}. Enter a positive integer for a cap or unlimited to remove it.")
+    answer = prompt("Max iterations", current)
+    if answer != current:
+        # Only an explicit unlimited spelling should clear a cap. The runtime
+        # resolver also truncates fractions such as 0.5 to zero (unlimited).
+        if answer.lower() in _UNLIMITED_SPELLINGS:
+            limit = None
+        else:
+            try:
+                limit = int(answer)
+            except ValueError:
+                limit = 0
+            if limit <= 0:
+                print_warning("Invalid turn limit, keeping current value")
+                return
+        config.setdefault("agent", {})["max_turns"] = limit
+        config.pop("max_turns", None)
+        print_success(f"Max iterations set to {turn_limit_label(resolve_turn_limit(limit))}")
+    remove_env_value("HERMES_MAX_ITERATIONS")
 
 
 def _prompt_number(label: str, current, cast=int):
@@ -453,22 +479,7 @@ def setup_agent_settings(config: dict):
     print_header("Agent Settings")
     _info(f"   Guide: {_DOCS_BASE}/user-guide/configuration", None)
 
-    # ── Max Iterations ── (config.yaml is authoritative; never surface a stale legacy .env value)
-    # If a legacy .env entry is still around (from pre-PR#18413 setups), prefer the config value so we don't
-    # surface a stale number to the user.
-    current_max = str(cfg_get(config, "agent", "max_turns", default=90))
-    _info("Maximum tool-calling iterations per conversation.",
-          "Higher = more complex tasks, but costs more tokens.",
-          f"Press Enter to keep {current_max}. Use 90 for most tasks or 150+ for open exploration.")
-    max_iter = _prompt_number("Max iterations", current_max)
-    if max_iter is None:
-        print_warning("Invalid number, keeping current value")
-    elif max_iter > 0:
-        # config.yaml only; gateway/run.py derives HERMES_MAX_ITERATIONS from agent.max_turns.
-        config.setdefault("agent", {})["max_turns"] = max_iter
-        config.pop("max_turns", None)
-        remove_env_value("HERMES_MAX_ITERATIONS")
-        print_success(f"Max iterations set to {max_iter}")
+    _prompt_turn_limit(config)
 
     # ── Tool Progress Display ──
     _info("", *_TOOL_PROGRESS_HELP)

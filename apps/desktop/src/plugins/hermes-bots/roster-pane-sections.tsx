@@ -1,4 +1,3 @@
-import { host } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 
 import { botRosterKey } from './data'
@@ -9,11 +8,9 @@ import type { ResolvedRosterGatewaySection } from './roster-sections'
 import type { BotMeta, GroupChat, RosterRow } from './types'
 import type { $botSections, SectionDialogState } from './user-sections'
 import {
-  deleteBotSection,
   GROUP_DRAG_PREFIX,
   groupDragKey,
   groupRowsBySection,
-  moveBotSection,
   moveBotsToSection,
   moveGroupChatsToSection,
   UNASSIGNED_SECTION_KEY
@@ -49,20 +46,6 @@ export function rosterSectionRenderers({
   renderGroupRow,
   sortedGroupRows
 }: RosterSectionRenderersProps) {
-  const removeSection = (id: string) => {
-    const name = userSections.find(section => section.id === id)?.name || ''
-    const { members, undo } = deleteBotSection(id, roster)
-
-    // No confirmation: nothing is lost (the bots fall back to Unassigned) and
-    // the toast's Undo puts the section and its members back.
-    host.notify({
-      action: { label: b.sections.undo, onClick: undo },
-      durationMs: 8_000,
-      kind: 'info',
-      message: b.sections.deleted(name, members.length)
-    })
-  }
-
   // USER SECTIONS — composed with the gateway sections, not instead of them.
   // The gateway headings own the top level whenever the roster shows more
   // than one connection (that axis answers "where does this run", which no
@@ -93,7 +76,6 @@ export function rosterSectionRenderers({
         .map(block => {
           const key = `${keyPrefix}${block.id ? `user-section:${block.id}` : UNASSIGNED_SECTION_KEY}`
           const collapsed = rosterSectionCollapsed(key)
-          const order = userSections.findIndex(section => section.id === block.id)
 
           return (
             <SectionDropZone
@@ -122,17 +104,24 @@ export function rosterSectionRenderers({
               }}
             >
               <UserSectionHeader
-                canMoveDown={order >= 0 && order < userSections.length - 1}
-                canMoveUp={order > 0}
-                collapsed={collapsed}
-                count={block.rows.length}
+                getRoster={() => roster}
                 id={block.id}
                 name={block.name}
-                onDelete={() => block.id && removeSection(block.id)}
-                onMove={delta => block.id && moveBotSection(block.id, delta)}
                 onRename={() => block.id && setSectionDialog({ id: block.id, mode: 'rename', name: block.name })}
-                onToggle={() => toggleRosterSection(key)}
-              />
+              >
+                {(action, rename) => (
+                  <RosterSectionHeader
+                    action={action}
+                    collapsed={collapsed}
+                    count={block.rows.length}
+                    icon={block.id ? 'folder' : 'inbox'}
+                    label={block.id ? block.name : b.sections.unassigned}
+                    onDoubleClick={rename}
+                    onToggle={() => toggleRosterSection(key)}
+                    tip={block.id ? b.sections.headingTip : undefined}
+                  />
+                )}
+              </UserSectionHeader>
               {collapsed ? null : block.rows.length ? (
                 <div className="grid min-w-0 gap-0.5">
                   {block.rows.map(row =>

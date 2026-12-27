@@ -29,6 +29,7 @@ import { isBotPinned } from '@/plugins/hermes-bots/hidden-bots'
 import { useBots } from '@/plugins/hermes-bots/i18n'
 import { screenBotOwnFirst } from '@/plugins/hermes-bots/screen-portal'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
+import { UserSectionHeader } from '@/plugins/hermes-bots/user-sections-ui'
 import { $hiddenSidebarAgents, agentSidebarKey } from '@/store/agent-sidebar-preferences'
 import { $activeConnectionId } from '@/store/connections'
 import { recordAction } from '@/store/desktop-metrics'
@@ -60,7 +61,7 @@ import { $sessionTiles } from '@/store/session-states'
 import { type NewSessionSplitHandler, startNewSessionDrag } from '../../new-session-drag'
 import { $pendingNewSessionTabs, newSessionTabKey } from '../../new-session-tab'
 import { tileOwnerRoute } from '../../session-tile-owner'
-import { useAgentSections } from '../agent-sections'
+import { agentSectionRoster, useAgentSections } from '../agent-sections'
 import { ProfileGroupHeaderSlot } from '../gateway-groups'
 import { useHiddenAgentCopy } from '../hidden-agent-copy'
 import { SimplifiedBotChatRow, useBotModeLoaded } from '../simplified-bot-chat-row'
@@ -861,12 +862,22 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
           key={block.key}
           role="group"
         >
-          <PortalSectionHeader
-            count={block.rows.length}
-            label={block.name || b.sections.unassigned}
-            onToggle={query ? undefined : () => props.onToggle(id, open)}
-            open={open}
-          />
+          <UserSectionHeader
+            getRoster={() => agentSectionRoster(agents, roster, owner)}
+            id={block.id}
+            name={block.name}
+          >
+            {(action, rename) => (
+              <PortalSectionHeader
+                action={action}
+                count={block.rows.length}
+                label={block.name || b.sections.unassigned}
+                onDoubleClick={rename}
+                onToggle={query ? undefined : () => props.onToggle(id, open)}
+                open={open}
+              />
+            )}
+          </UserSectionHeader>
           {open &&
             block.rows.map(agent =>
               renderCard(agent, machineKey, block.rows, `${machineKey}:${block.key}`, deviceOpen)

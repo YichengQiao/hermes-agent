@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, type RenderOptions, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, type RenderOptions, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -18,6 +18,7 @@ import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $defaultProfileRoute } from '@/store/default-profile'
 import type * as FleetRosterStore from '@/store/fleet-roster'
 import { refreshFleetRoster } from '@/store/fleet-roster'
+import { $notifications } from '@/store/notifications'
 import type * as ProfileStore from '@/store/profile'
 import { $profiles, $unfinishedProfileDeletes, refreshProfiles } from '@/store/profile'
 import { stubMenuDomApis } from '@/test/jsdom'
@@ -443,6 +444,39 @@ describe('Bot Mode roster sections on the Agents page', () => {
     $botSections.set([])
     $botMeta.set({})
     $sidebarAgentExpanded.set({})
+    $notifications.set([])
+    $lastRoster.set([])
+  })
+
+  it('renames a section from its heading and clears membership when the section is deleted', async () => {
+    $botSections.set([{ id: 'w', name: 'Writing' }])
+    // A second member is on another machine, outside the current directory.
+    $lastRoster.set([{ name: 'peer', connectionId: 'beta', sourceScoped: true }])
+    $botMeta.set({ ...$botMeta.get(), 'beta::peer': { sectionId: 'w', sectionName: 'Writing' } })
+    mountDirectory()
+
+    fireEvent.doubleClick(screen.getByRole('button', { name: `${en.common.collapse}: Writing` }))
+    const input = await screen.findByDisplayValue('Writing')
+    fireEvent.change(input, { target: { value: 'Editing' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect($botMeta.get()['alpha::drafts']?.sectionName).toBe('Editing'))
+
+    expect($botMeta.get()['beta::peer']?.sectionName).toBe('Editing')
+
+    fireEvent.pointerDown(screen.getByRole('button', { name: botsText().sections.options('Editing') }), {
+      button: 0,
+      ctrlKey: false
+    })
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.common.delete }))
+    await waitFor(() => expect($botMeta.get()['alpha::drafts']?.sectionId).toBeFalsy())
+    expect($botMeta.get()['beta::peer']?.sectionId).toBeFalsy()
+    expect($botSections.get()).toEqual([])
+    expect(screen.getByRole('button', { name: 'Drafts · Laptop' })).toBeTruthy()
+
+    act(() => $notifications.get().find(item => item.action?.label === botsText().sections.undo)?.action?.onClick())
+    await waitFor(() => expect($botMeta.get()['alpha::drafts']?.sectionId).toBe('w'))
+    expect($botMeta.get()['beta::peer']?.sectionId).toBe('w')
+    expect($botSections.get()).toEqual([{ id: 'w', name: 'Editing' }])
   })
 
   it('lists agents under their sections in stored order, unfiled last, and keeps a fold', () => {

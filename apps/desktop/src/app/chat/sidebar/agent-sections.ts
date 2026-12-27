@@ -35,6 +35,16 @@ export function agentRosterRow(agent: SimplifiedAgent, roster: RosterRow[], owne
   return unscoped ?? { ...row, targetProfile: agent.targetProfile || agent.profile }
 }
 
+// A heading may show just one machine or a search result. Include the other machines and any
+// agents already shown by the directory but not yet listed in the Bot Mode roster.
+export function agentSectionRoster(
+  agents: readonly SimplifiedAgent[],
+  roster: RosterRow[],
+  owner: null | string
+): RosterRow[] {
+  return [...new Set([...roster, ...agents.map(agent => agentRosterRow(agent, roster, owner))])]
+}
+
 /** `agentRosterRow` for one agent, live. */
 export function useAgentRosterRow(agent: SimplifiedAgent): RosterRow {
   const roster = useStore($lastRoster)

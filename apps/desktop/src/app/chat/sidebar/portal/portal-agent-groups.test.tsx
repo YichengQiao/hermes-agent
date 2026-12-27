@@ -880,6 +880,26 @@ describe('Bot Mode roster sections', () => {
     $lastRoster.set([])
   })
 
+  it('moves a section from its heading menu without offering actions for Unassigned', async () => {
+    $botSections.set([
+      { id: 'w', name: 'Writing' },
+      { id: 'r', name: 'Research' }
+    ])
+    $botMeta.set({ ...filed('studio', 'research', 'r'), ...filed('studio', 'drafts', 'w') })
+    mount([
+      agent('studio', 'drafts', 'Studio'),
+      agent('studio', 'research', 'Studio'),
+      agent('studio', 'default', 'Studio')
+    ])
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Research' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: botsText().sections.moveUp }))
+    expect(sectionsShown().map(([name]) => name)).toEqual(['Research', 'Writing', expect.stringMatching(/unassigned/i)])
+    expect(
+      screen.queryByRole('button', { name: botsText().sections.options(botsText().sections.unassigned) })
+    ).toBeNull()
+  })
+
   it('groups a machine’s agents under its sections in their stored order, unfiled last, and folds one', () => {
     $botSections.set([
       { id: 'w', name: 'Writing' },

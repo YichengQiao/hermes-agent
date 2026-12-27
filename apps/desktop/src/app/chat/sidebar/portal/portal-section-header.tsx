@@ -7,6 +7,7 @@ interface PortalSectionHeaderProps {
   label: string
   /** Present only for collapsible sections; the header then becomes the disclosure button. */
   open?: boolean
+  onDoubleClick?: () => void
   onToggle?: () => void
   /** A count badge beside the disclosure (Agents, 147:6259). */
   count?: number
@@ -15,7 +16,7 @@ interface PortalSectionHeaderProps {
 
 /** A section's caption (label 16292:15524): the label on the row inset with the disclosure chevron
  *  right after it, then at the end an optional count badge and a trailing action. */
-export function PortalSectionHeader({ label, open, onToggle, count, action }: PortalSectionHeaderProps) {
+export function PortalSectionHeader({ label, open, onDoubleClick, onToggle, count, action }: PortalSectionHeaderProps) {
   const trailing = (
     <>
       {onToggle && <ChevronDown aria-hidden className="portal-section-chevron" />}
@@ -30,12 +31,17 @@ export function PortalSectionHeader({ label, open, onToggle, count, action }: Po
   return (
     <div className="portal-section-header" data-slot="sidebar-section-label">
       {onToggle ? (
-        <RowButton aria-expanded={open} className="portal-section-title" onClick={onToggle}>
+        <RowButton
+          aria-expanded={open}
+          className="portal-section-title"
+          onClick={onToggle}
+          onDoubleClick={onDoubleClick}
+        >
           <span className="portal-section-label">{label}</span>
           {trailing}
         </RowButton>
       ) : (
-        <span className="portal-section-title">
+        <span className="portal-section-title" onDoubleClick={onDoubleClick}>
           <span className="portal-section-label">{label}</span>
           {trailing}
         </span>

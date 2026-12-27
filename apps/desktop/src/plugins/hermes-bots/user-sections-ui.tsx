@@ -27,6 +27,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  host,
   Input,
   isSubmitEnter,
   useI18n,
@@ -35,8 +36,15 @@ import {
 import { type DragEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 
 import { useBots } from './i18n'
-import { RosterSectionHeader } from './roster-sections'
-import { $draggingBot, BOT_DRAG_MIME } from './user-sections'
+import type { RosterRow } from './types'
+import {
+  $botSections,
+  $draggingBot,
+  BOT_DRAG_MIME,
+  deleteBotSection,
+  moveBotSection,
+  renameBotSection
+} from './user-sections'
 
 // ── name dialog ──────────────────────────────────────────────────────────────
 
@@ -62,14 +70,7 @@ interface SectionNameDialogProps {
 /** One small dialog for both creating and renaming a section — the app renames
  *  sessions through the same Dialog + Input + Cancel/Save shape, so a section
  *  rename feels like every other rename. */
-export function SectionNameDialog({
-  copy,
-  initialName,
-  mode,
-  onOpenChange,
-  onSubmit,
-  open
-}: SectionNameDialogProps) {
+export function SectionNameDialog({ copy, initialName, mode, onOpenChange, onSubmit, open }: SectionNameDialogProps) {
   const { t } = useI18n()
   const b = useBots()
   const createCopy = mode === 'create' ? copy : undefined
@@ -155,56 +156,50 @@ export function SectionNameDialog({
 // ── heading ──────────────────────────────────────────────────────────────────
 
 interface UserSectionHeaderProps {
-  canMoveDown: boolean
-  canMoveUp: boolean
-  collapsed: boolean
-  count: number
-  /** null for Unassigned, which has no record and therefore no menu. */
+  children: (action?: ReactNode, rename?: () => void) => ReactNode
+  getRoster: () => RosterRow[]
   id: null | string
   name: string
-  onDelete: () => void
-  onMove: (delta: number) => void
-  onRename: () => void
-  onToggle: () => void
+  /** The classic pane owns its dialog outside the list. */
+  onRename?: () => void
 }
 
-export function UserSectionHeader({
-  canMoveDown,
-  canMoveUp,
-  collapsed,
-  count,
-  id,
-  name,
-  onDelete,
-  onMove,
-  onRename,
-  onToggle
-}: UserSectionHeaderProps) {
+/** Each surface keeps its own disclosure and count. Section edits always apply to the whole roster. */
+export function UserSectionHeader({ children, getRoster, id, name, onRename }: UserSectionHeaderProps) {
   const b = useBots()
   const { t } = useI18n()
+  const sections = useValue($botSections)
+  const [renaming, setRenaming] = useState(false)
 
-  // Unassigned has no record to rename, reorder or delete — it is whatever is
-  // left over — so it gets the plain heading rather than a menu of disabled
-  // items.
   if (!id) {
-    return (
-      <RosterSectionHeader
-        collapsed={collapsed}
-        count={count}
-        icon="inbox"
-        label={b.sections.unassigned}
-        onToggle={onToggle}
-      />
-    )
+    return children()
+  }
+
+  const order = sections.findIndex(section => section.id === id)
+  const rename = onRename ?? (() => setRenaming(true))
+  const onDelete = () => {
+    const { members, undo } = deleteBotSection(id, getRoster())
+
+    host.notify({
+      action: { label: b.sections.undo, onClick: undo },
+      durationMs: 8_000,
+      kind: 'info',
+      message: b.sections.deleted(name, members.length)
+    })
   }
 
   // RIGHT-CLICK IS THE SAME MENU. The ⋯ button only appears on hover and is a
   // small target; right-clicking the heading is what people actually try
   // first. Both drive the identical actions, so neither can drift.
   const items = [
-    { icon: 'edit', label: b.sections.rename, onSelect: onRename },
-    { disabled: !canMoveUp, icon: 'arrow-up', label: b.sections.moveUp, onSelect: () => onMove(-1) },
-    { disabled: !canMoveDown, icon: 'arrow-down', label: b.sections.moveDown, onSelect: () => onMove(1) }
+    { icon: 'edit', label: b.sections.rename, onSelect: rename },
+    { disabled: order <= 0, icon: 'arrow-up', label: b.sections.moveUp, onSelect: () => moveBotSection(id, -1) },
+    {
+      disabled: order < 0 || order >= sections.length - 1,
+      icon: 'arrow-down',
+      label: b.sections.moveDown,
+      onSelect: () => moveBotSection(id, 1)
+    }
   ]
 
   const action = (
@@ -235,33 +230,35 @@ export function UserSectionHeader({
   )
 
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div data-section-id={id} data-slot="bots-section-heading">
-          <RosterSectionHeader
-            action={action}
-            collapsed={collapsed}
-            count={count}
-            icon="folder"
-            label={name}
-            onDoubleClick={onRename}
-            onToggle={onToggle}
-            tip={b.sections.headingTip}
-          />
-        </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent>
-        {items.map(item => (
-          <ContextMenuItem disabled={item.disabled} key={item.label} onSelect={item.onSelect}>
-            {item.label}
+    <>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div className="group/section" data-section-id={id} data-slot="bots-section-heading">
+            {children(action, rename)}
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          {items.map(item => (
+            <ContextMenuItem disabled={item.disabled} key={item.label} onSelect={item.onSelect}>
+              {item.label}
+            </ContextMenuItem>
+          ))}
+          <ContextMenuSeparator />
+          <ContextMenuItem onSelect={onDelete} variant="destructive">
+            {t.common.delete}
           </ContextMenuItem>
-        ))}
-        <ContextMenuSeparator />
-        <ContextMenuItem onSelect={onDelete} variant="destructive">
-          {t.common.delete}
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
+        </ContextMenuContent>
+      </ContextMenu>
+      {renaming && (
+        <SectionNameDialog
+          initialName={name}
+          mode="rename"
+          onOpenChange={setRenaming}
+          onSubmit={next => renameBotSection(id, next, getRoster())}
+          open
+        />
+      )}
+    </>
   )
 }
 

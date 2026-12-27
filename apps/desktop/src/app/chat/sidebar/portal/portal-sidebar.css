@@ -1570,7 +1570,7 @@ button.portal-section-title:hover {
   flex-direction: column;
 }
 
-.portal-agent-section > .portal-section-header {
+.portal-agent-section .portal-section-header {
   padding-block: 0.375rem 0.25rem;
   padding-inline: var(--portal-sidebar-machine-pad) 0.25rem;
 }

@@ -18,14 +18,19 @@ import { $lastRoster } from '@/plugins/hermes-bots/data'
 import { useBots } from '@/plugins/hermes-bots/i18n'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
 import { createBotSection, moveBotsToSection } from '@/plugins/hermes-bots/user-sections'
-import { SectionNameDialog } from '@/plugins/hermes-bots/user-sections-ui'
+import { SectionNameDialog, UserSectionHeader } from '@/plugins/hermes-bots/user-sections-ui'
 import { $sidebarAgentExpanded } from '@/store/agent-sidebar-preferences'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $defaultProfileRoute } from '@/store/default-profile'
 import { refreshFleetRoster } from '@/store/fleet-roster'
 import { $profiles, refreshProfiles } from '@/store/profile'
 
-import { agentRosterRow, type AgentSectionBlock, useAgentSections } from '../chat/sidebar/agent-sections'
+import {
+  agentRosterRow,
+  type AgentSectionBlock,
+  agentSectionRoster,
+  useAgentSections
+} from '../chat/sidebar/agent-sections'
 import { AgentSectionSubmenu, CONTEXT_AGENT_MENU_KIT } from '../chat/sidebar/portal/portal-bot-agent-items'
 import { useBotModeLoaded } from '../chat/sidebar/simplified-bot-chat-row'
 import { useFleetRoster } from '../chat/sidebar/use-fleet-roster'
@@ -243,7 +248,7 @@ function AgentDirectoryGrid({ agents, isDefault, onNewSection }: AgentDirectoryG
   )
 }
 
-interface AgentDirectorySectionsProps extends Omit<AgentRowsProps, 'agents' | 'selected'> {
+interface AgentDirectorySectionsProps extends Omit<AgentRowsProps, 'selected'> {
   blocks: AgentSectionBlock[]
   /** A search holds every section open and drops the ones it emptied. */
   searching: boolean
@@ -252,7 +257,7 @@ interface AgentDirectorySectionsProps extends Omit<AgentRowsProps, 'agents' | 's
 /** The grid split into Bot Mode's roster sections, in their stored order with unfiled agents last,
  *  each a disclosure whose state persists with the sidebar's own. An empty section keeps its heading
  *  (it is somewhere the user made); an empty Unassigned does not. */
-function AgentDirectorySections({ blocks, isDefault, searching }: AgentDirectorySectionsProps) {
+function AgentDirectorySections({ agents, blocks, isDefault, searching }: AgentDirectorySectionsProps) {
   const b = useBots()
   const { t } = useI18n()
   const expanded = useStore($sidebarAgentExpanded)
@@ -301,23 +306,33 @@ function AgentDirectorySections({ blocks, isDefault, searching }: AgentDirectory
           }}
           role="group"
         >
-          <PageSectionHeader
-            heading="h3"
-            meta={block.rows.length}
-            title={
-              <button
-                aria-expanded={open}
-                aria-label={`${open ? t.common.collapse : t.common.expand}: ${name}`}
-                className="agent-directory-group-toggle"
-                disabled={searching}
-                onClick={() => $sidebarAgentExpanded.set({ ...$sidebarAgentExpanded.get(), [id]: !open })}
-                type="button"
-              >
-                <span className="agent-directory-group-name">{name}</span>
-                <ChevronDown aria-hidden className="agent-directory-group-chevron" />
-              </button>
-            }
-          />
+          <UserSectionHeader
+            getRoster={() => agentSectionRoster(agents, roster, owner)}
+            id={block.id}
+            name={block.name}
+          >
+            {(action, rename) => (
+              <PageSectionHeader
+                action={action}
+                heading="h3"
+                meta={block.rows.length}
+                title={
+                  <button
+                    aria-expanded={open}
+                    aria-label={`${open ? t.common.collapse : t.common.expand}: ${name}`}
+                    className="agent-directory-group-toggle"
+                    disabled={searching}
+                    onClick={() => $sidebarAgentExpanded.set({ ...$sidebarAgentExpanded.get(), [id]: !open })}
+                    onDoubleClick={rename}
+                    type="button"
+                  >
+                    <span className="agent-directory-group-name">{name}</span>
+                    <ChevronDown aria-hidden className="agent-directory-group-chevron" />
+                  </button>
+                }
+              />
+            )}
+          </UserSectionHeader>
           {open && block.rows.length > 0 && (
             <AgentDirectoryGrid agents={block.rows} isDefault={isDefault} onNewSection={setNaming} />
           )}
@@ -443,7 +458,12 @@ export function AgentDirectory({ onClose }: { onClose: () => void }) {
             {visible.length === 0 ? (
               <PanelEmpty title={t.commandCenter.noResults} />
             ) : sectionsOf ? (
-              <AgentDirectorySections blocks={sectionsOf(visible)} isDefault={isDefault} searching={Boolean(needle)} />
+              <AgentDirectorySections
+                agents={agents}
+                blocks={sectionsOf(visible)}
+                isDefault={isDefault}
+                searching={Boolean(needle)}
+              />
             ) : (
               <AgentDirectoryGrid agents={visible} isDefault={isDefault} />
             )}

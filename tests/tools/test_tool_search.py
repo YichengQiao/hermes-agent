@@ -266,6 +266,46 @@ def test_search_distinguishes_personal_results_from_another_service():
         registry.deregister(name)
 
 
+def test_search_keeps_mixed_case_service_names_whole_and_splits_action_words():
+    from tools.deferral import build_catalog, dispatch_tool_search, search_catalog
+    from tools.registry import registry
+
+    target = _td("mcp__opnsense__opn_gateway_status")
+    rival = _td("mcp__other__gateway_status", "Read OPNsense gateway status. List services.")
+    # A partial service name must not turn gatewayStatus into a single search term.
+    unrelated = _td("mcp__gatewaystatus-admin__initialize")
+    queries = ["opnsense gateway status", "OPNsense gateway status", "oPnSeNsE gatewayStatus"]
+    tools = [target, rival, unrelated]
+    for tool in tools:
+        fn = tool["function"]
+        registry.register(fn["name"], "mcp-" + fn["name"].split("__")[1], fn, lambda **kw: "{}")
+    try:
+        groups = json.loads(dispatch_tool_search(
+            {"queries": queries}, current_tool_defs=tools))["results"]
+        assert [g["query"] for g in groups] == queries
+        for group in groups:
+            assert group["outcome"] == "found"
+            assert group["matches"] == [target["function"]["name"]]
+
+        catalog = build_catalog(tools)
+        assert search_catalog(catalog, "OPNsense list gateway") == [catalog[0]]
+    finally:
+        for tool in tools:
+            registry.deregister(tool["function"]["name"])
+
+
+def test_mixed_case_disconnected_service_does_not_fall_through_to_another_provider():
+    from tools.tool_search_catalog import CatalogEntry, Service, resolve_search
+
+    name = "mcp__other__gateway_status"
+    rival = CatalogEntry(name, "", _td(name, "Read OPNsense gateway status."), "mcp", "mcp-other")
+    result = resolve_search([rival], "OPNsense gateway status", 5, loaded=[],
+                            services={Service("opnsense", connected=False)})
+    assert result.outcome == "not_connected"
+    assert result.apps == ("opnsense",)
+    assert not result.hits
+
+
 def test_search_combines_native_hints_with_vendor_rank_and_connection_status():
     from tools.connectors.gateway.bridge import ConnectorLeg
     from tools.connectors.gateway.wire import ConnectorSearchResponse

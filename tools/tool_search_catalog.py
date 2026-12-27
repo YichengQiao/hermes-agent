@@ -201,11 +201,27 @@ class Resolution:
     unmatched: tuple[str, ...] = ()
 
 
-def _anchors(words: set[str], services: set[Service]) -> set[str]:
+def _service_aliases(services: set[Service]) -> dict[tuple[str, ...], set[str]]:
     aliases: dict[tuple[str, ...], set[str]] = {}
     for service in services:
         for parts in service.aliases():
             aliases.setdefault(parts, set()).add(service.name)
+    return aliases
+
+
+def _query_words(query: str, aliases: dict[tuple[str, ...], set[str]]) -> list[str]:
+    # Keep a known service like OPNsense whole without losing the boundaries in gatewayStatus.
+    raw = set(_TOKEN_RE.findall(query.lower()))
+    labels = {part for parts in aliases if raw.issuperset(parts) for part in parts}
+
+    def fold_service(match: re.Match[str]) -> str:
+        word = match[0].lower()
+        return word if word in labels else match[0]
+
+    return _words(_TOKEN_RE.sub(fold_service, query))
+
+
+def _anchors(words: set[str], aliases: dict[tuple[str, ...], set[str]]) -> set[str]:
     names = set()
     candidates = {w for w in words - _STOP if len(w) >= 3 and _stem(w) not in _ACTIONS}
     for parts, labels in list(aliases.items()):
@@ -318,12 +334,14 @@ def resolve_search(catalog: list[CatalogEntry], query: str, limit: int, *,
     exact = _exact(catalog, query)
     if not exact and (direct := _exact(loaded, "_".join(query.split()))):
         return Resolution("loaded", loaded=(direct.name,))
-    words = set(_words(query))
     services = services | {Service(e.service) for e in catalog if e.service}
-    anchors = _anchors(words, services)
+    aliases = _service_aliases(services)
+    ordered = _query_words(query, aliases)
+    words = set(ordered)
+    anchors = _anchors(words, aliases)
     pool = [e for e in catalog if not anchors or e.service in anchors]
     if anchors and not exact:
-        tail = "_".join(w for w in _words(query) if w in words)
+        tail = "_".join(w for w in ordered if w in words)
         exact = _exact(pool, tail)
     if not exact and anchors and not pool and not degraded:
         offline = {s.name for s in services if s.connected is False} - {s.name for s in services if s.connected}
@@ -335,7 +353,7 @@ def resolve_search(catalog: list[CatalogEntry], query: str, limit: int, *,
     strong = [h for h in ranked if h.tier == "strong"]
     partial = [h for h in ranked if h.tier == "partial"][:3]
     if not (exact or strong or vendor or anchors):
-        stems, query_tokens = set(map(_stem, words - _STOP)), set(_tokenize(query))
+        stems, query_tokens = set(map(_stem, words - _STOP)), set(map(_stem, ordered))
         direct_hits = [h.entry.name for h in _rank(loaded, words, False)
                        if (h.tier == "strong" and _states_purpose(h.entry, stems))
                        or set(_tokenize(h.entry.name)) <= query_tokens]
@@ -360,7 +378,10 @@ def search_catalog(catalog: list[CatalogEntry], query: str, limit: int = 5, *,
     result = resolve_search(catalog, query, limit, loaded=[], services=set(), stats=corpus_stats)
     if result.outcome == "found":
         return [h.entry for h in result.hits if h.tier == "strong"]
-    tokens = set(_tokenize(query))
+    if not result.hits:
+        return []
+    aliases = _service_aliases({Service(e.service) for e in catalog if e.service})
+    tokens = set(map(_stem, _query_words(query, aliases)))
     stats = corpus_stats or _corpus_stats(catalog)
     if not tokens <= stats.keys() or len(tokens) > _SHORT_QUERY_TERMS:
         return []

@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, Literal, Optional
 
 from agent import turn_retry_receipt
 from agent.message_metadata import append_message
+from agent.message_sanitization import close_interrupted_tool_sequence
 from agent.reasoning_promotion import answer_in_reasoning_capability, is_signed_thinking_block
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
@@ -175,6 +176,16 @@ def _absorb_continuation_fragments(final_response: Any, parts: Any, messages: An
             frag.pop("_length_continuation_fragment", None)
             frag.pop("_length_continuation_nudge", None)
     return _join_truncated_parts([*parts, (final_response, False)]), True
+
+
+def _drop_retry_scaffolding(messages: list[dict]) -> None:
+    """Keep synthetic retries out of both the final transcript and partial exits."""
+    while (
+        messages
+        and isinstance(messages[-1], dict)
+        and any(messages[-1].get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS)
+    ):
+        messages.pop()
 
 
 def finish_text_response(
@@ -373,11 +384,8 @@ def finish_text_response(
 
     # Dropped tool-call recovery (seen with Claude via gateways): finish_reason="tool_calls" with empty
     # tool_calls would end the turn unstarted; re-prompt (max 3 CONSECUTIVE stalls).
-    if (
-        finish_reason == "tool_calls"
-        and not assistant_message.tool_calls
-        and getattr(agent, "_dropped_toolcall_retries", 0) < 3
-    ):
+    dropped_call = finish_reason == "tool_calls" and not assistant_message.tool_calls
+    if dropped_call and getattr(agent, "_dropped_toolcall_retries", 0) < 3:
         agent._dropped_toolcall_retries = getattr(agent, "_dropped_toolcall_retries", 0) + 1
         logger.warning(
             "finish_reason=tool_calls with empty tool_calls array "
@@ -402,17 +410,20 @@ def finish_text_response(
         final_response = None
         return _verdict("continue")
 
-    # Genuine turn end (no dropped-tool-call mismatch): clear stall budget.
     agent._dropped_toolcall_retries = 0
-
-    # Pop prefill / empty-retry scaffolding before the final response or
-    # verification follow-up; it must not become durable transcript.
-    while (
-        messages
-        and isinstance(messages[-1], dict)
-        and any(messages[-1].get(flag) for flag in _EPHEMERAL_SCAFFOLDING_FLAGS)
-    ):
-        messages.pop()
+    _drop_retry_scaffolding(messages)
+    if dropped_call:
+        # The final narration still describes an action that never ran.
+        error = (
+            "The model signaled a tool call but sent no call after three retries. "
+            "That action did not run. Check earlier results before retrying with another model."
+        )
+        agent._cleanup_task_resources(effective_task_id)
+        close_interrupted_tool_sequence(messages, error)
+        agent._persist_session(messages, conversation_history)
+        return _verdict("return", stamp_failure(
+            partial_result(messages, api_call_count, error), "malformed_tool_call", False,
+        ))
 
     _sg = apply_stop_gates(
         agent, final_msg, final_response=final_response, messages=messages,

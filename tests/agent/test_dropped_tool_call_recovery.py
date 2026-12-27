@@ -29,8 +29,10 @@ def loop_agent():
     so we can stage a dropped-tool-call response + continuation pair on
     ``.chat.completions.create``."""
     from run_agent import AIAgent
+    from tests.agent.test_run_agent import _make_tool_defs
+
     with (
-        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
         patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
@@ -123,12 +125,38 @@ class TestDroppedToolCallRecovery:
         ):
             result = loop_agent.run_conversation("review the PR")
 
-        # 1 initial call + at most 3 bounded re-prompts = 4 total before the
-        # guard stops firing. It must NOT consume all 9 staged stalls.
-        assert loop_agent.client.chat.completions.create.call_count <= 4, (
-            "Consecutive dropped tool calls must be bounded (no infinite loop)."
-        )
-        assert result is not None
+        # One initial call and three nudges. The last narration is not an answer.
+        assert loop_agent.client.chat.completions.create.call_count == 4
+        assert result["completed"] is False
+        assert result["partial"] is True
+        assert result["failure_reason"] == "malformed_tool_call"
+        assert result["failure_retryable"] is False
+        assert "tool call" in result["final_response"].lower()
+        assert [m["role"] for m in result["messages"]] == ["user"]
+
+    def test_exhaustion_after_a_tool_keeps_the_result_and_closes_the_turn(self, loop_agent):
+        from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+
+        loop_agent.client.chat.completions.create.side_effect = [
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=[
+                _mock_tool_call(name="web_search", arguments='{"query": "weather"}'),
+            ]),
+            *[_dropped_tool_call_response("Checking again.") for _ in range(4)],
+        ]
+        with (
+            patch("tools.calls.handle_function_call", return_value="sunny") as dispatch,
+            patch.object(loop_agent, "_persist_session") as persist,
+            patch.object(loop_agent, "_save_trajectory"),
+            patch.object(loop_agent, "_cleanup_task_resources"),
+        ):
+            result = loop_agent.run_conversation("check the weather")
+
+        dispatch.assert_called_once()
+        assert result["completed"] is False
+        persisted = persist.call_args.args[0]
+        assert [m["role"] for m in persisted] == ["user", "assistant", "tool", "assistant"]
+        assert "sunny" in persisted[-2]["content"]
+        assert persisted[-1]["content"] == result["final_response"]
 
     def test_nudge_pair_is_ephemeral_scaffolding(self, loop_agent):
         """The re-prompt pair (interim assistant turn + synthetic user nudge)

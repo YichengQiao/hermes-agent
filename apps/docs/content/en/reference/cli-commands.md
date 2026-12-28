@@ -2392,7 +2392,7 @@ After an update, when this agent still runs an old `hermes dashboard` / `hermes 
 
 | Option | Description |
 |--------|-------------|
-| `--install-id` | Print this installation's identity and path, then exit. |
+| `--install-id` | Print only the installation ID used under `update.installs` in `config.yaml`, then exit. To see the installation path, run `hermes status --full` and look for `Project` under `Environment`. |
 | `--set-channel CHANNEL` | Persist the update channel for this source installation without applying an update: `stable` (published releases) or `main` (every commit). Bundled applications have a fixed build channel and refuse channel changes. |
 | `--channel CHANNEL` | Select a source channel for this invocation only (`stable` or `main`); nothing is saved. |
 | `--branch NAME` | Select a source branch for this invocation; takes precedence over source channel selection. |

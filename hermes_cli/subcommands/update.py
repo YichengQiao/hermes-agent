@@ -103,8 +103,8 @@ def build_update_parser(subparsers, *, cmd_update: Callable) -> None:
         action="store_true",
         default=False,
         help=(
-            "Print this install's id and path (the id keys its per-install "
-            "channel record in config.yaml) and exit."
+            "Print only the installation ID used under update.installs in "
+            "config.yaml and exit. For the path, see Project in 'hermes status --full'."
         ),
     )
     update_parser.add_argument(

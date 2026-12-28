@@ -389,10 +389,10 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
     ``shutil.rmtree`` stops at the first entry it cannot unlink.  Git marks
     loose object files read-only on Windows (``WinError 5``), and package
     installs (Nix store, deb/rpm) are copied ``r--r--r--`` into ``0555``
-    directories on POSIX, where unlinking needs a writable *parent*.  Clear the
-    write bit on the failing path and on its parent, then retry the exact
-    operation that failed.  Only ``PermissionError`` is retried: every other
-    failure keeps ``shutil.rmtree``'s semantics (and ``ignore_errors``).
+    directories on POSIX, where unlinking needs a writable *parent*.  Restore
+    write access where needed, then retry the exact operation that failed.
+    Only ``PermissionError`` is retried: every other failure keeps
+    ``shutil.rmtree``'s semantics (and ``ignore_errors``).
     """
 
     def _on_error(func, fpath, exc_info):
@@ -400,10 +400,16 @@ def rmtree_readonly(path: str | Path, *, ignore_errors: bool = False) -> None:
         exc = exc_info[1] if isinstance(exc_info, tuple) else exc_info
         if not isinstance(exc, PermissionError):
             raise exc
-        for candidate in (os.path.dirname(fpath), fpath):
-            if candidate:
-                with suppress(OSError):
-                    os.chmod(candidate, os.stat(candidate).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        # POSIX unlink/rmdir only need the parent. Changing the entry itself
+        # could change a link target or another hard link to the same file.
+        parent_only = os.name == "posix" and func in (os.unlink, os.rmdir)
+        parent = os.path.dirname(fpath)
+        candidates = (parent,) if parent_only else (parent, fpath)
+        for candidate in candidates:
+            with suppress(OSError):
+                mode = os.lstat(candidate).st_mode
+                if not stat.S_ISLNK(mode):
+                    os.chmod(candidate, mode | stat.S_IWUSR | stat.S_IXUSR)
         func(fpath)
 
     try:

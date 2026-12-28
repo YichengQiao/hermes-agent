@@ -95,6 +95,36 @@ class TestSkillManageBatch(unittest.TestCase):
         (path / "SKILL.md").write_text(SK.format(n=label), encoding="utf-8")
         return path
 
+    @pytest.mark.platforms("linux", "macos")
+    def test_batch_discards_read_only_copies_without_changing_link_targets(self):
+        from tools.registry import registry
+
+        skill = self._seed("probe", "probe")
+        target = Path(self.home, "original")
+        target.write_text("keep", encoding="utf-8")
+        target.chmod(0o444)
+        with tempfile.TemporaryDirectory(dir=skill) as assets, tempfile.TemporaryDirectory() as scratch, \
+                patch.object(tempfile, "tempdir", scratch):
+            refs = Path(assets)
+            (refs / "link").symlink_to(target)
+            refs.chmod(0o555)
+            for before, after, rollback in [("1", "2", False), ("2", "3", True)]:
+                with self.subTest(rollback=rollback):
+                    ops = [{"action": "patch", "name": "probe",
+                            "old_string": f"Step {before}.", "new_string": f"Step {after}."}]
+                    if rollback:
+                        ops.append({"action": "write_file", "name": "probe",
+                                    "file_path": "bad/nope.md", "file_content": "x"})
+                    result = json.loads(registry.dispatch("skill_manage", {"operations": ops}))
+                    self.assertEqual(result["success"], not rollback, result)
+                    if rollback:
+                        self.assertEqual(result["failed_index"], 1, result)
+                    self.assertIn("Step 2.", (skill / "SKILL.md").read_text(encoding="utf-8"))
+                    self.assertEqual(list(Path(scratch).glob("skill_batch_*")), [])
+                    self.assertEqual(list(skill.parent.glob(".probe.rollback-*")), [])
+                    self.assertEqual(refs.stat().st_mode & 0o777, 0o555)
+                    self.assertEqual(target.stat().st_mode & 0o777, 0o444)
+
     def test_failed_batch_leaves_no_history_or_patch_count(self):
         from tools import skill_ledger, skill_usage
 
@@ -408,7 +438,7 @@ class TestSkillManageBatch(unittest.TestCase):
                 raise OSError("disk full")
             return real_copytree(src, dst, *a, **k)
 
-        with _patch("shutil.copytree", side_effect=flaky_copytree):
+        with _patch("shutil.copytree", side_effect=flaky_copytree), _patch.object(tempfile, "tempdir", self.home):
             r = self._call("probe", [
                 {"action": "patch",
                  "old_string": "Step 1.", "new_string": "Step ONE."},
@@ -417,6 +447,8 @@ class TestSkillManageBatch(unittest.TestCase):
             ])
         self.assertFalse(r["success"], r)
         self.assertIn("ROLLBACK FAILED", r["error"])
+        snapshot, = Path(self.home).glob("skill_batch_*/probe/SKILL.md")
+        self.assertIn("Step 1.", snapshot.read_text(encoding="utf-8"))
         # The skill directory was NOT destroyed by the failed rollback:
         # the half applied state survives instead of nothing at all.
         skill_md = os.path.join(self.home, "skills", "probe", "SKILL.md")

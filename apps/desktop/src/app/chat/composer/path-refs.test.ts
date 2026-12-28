@@ -36,6 +36,18 @@ describe('pathifyRefs', () => {
     expect(pathifyRefs('@apps/desktop/ and @src/main.ts')).toBe('@folder:`apps/desktop` and @file:`src/main.ts`')
   })
 
+  it('keeps inline code literal while promoting paths in the surrounding prose', () => {
+    expect(pathifyRefs('see @src/app.ts then `npm i @types/node` in @docs/')).toBe(
+      'see @file:`src/app.ts` then `npm i @types/node` in @folder:`docs`'
+    )
+  })
+
+  it.each(['```', '~~~'])('leaves paths inside a %s fence alone', fence => {
+    const code = [fence + 'sh', 'run -e @config/vars.yml', fence].join('\n')
+
+    expect(pathifyRefs(code + '\n@docs/')).toBe(code + '\n@folder:`docs`')
+  })
+
   it('leaves an already-typed directive alone', () => {
     const text = 'look at @folder:`apps/desktop` ok'
 
@@ -75,6 +87,14 @@ describe('chipTypedPathOnSpace', () => {
     expect(chipTypedPathOnSpace(event)).toBe(true)
     expect(editor.querySelector('[data-ref-kind="file"]')).not.toBeNull()
     expect(composerPlainText(editor)).toBe('read @file:`src/main.ts` ')
+  })
+
+  it.each(['run `npm i @types/node', '```sh\nrun -e @config/vars.yml'])('keeps a space inside code literal: %s', text => {
+    const { editor, event } = spaceOn(text)
+
+    expect(chipTypedPathOnSpace(event)).toBe(false)
+    expect(composerPlainText(editor)).toBe(text)
+    expect(editor.querySelector('[data-ref-text]')).toBeNull()
   })
 
   it('leaves a handle alone', () => {

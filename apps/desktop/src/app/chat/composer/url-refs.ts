@@ -26,7 +26,7 @@ interface TextRange {
   start: number
 }
 
-const containsIndex = (ranges: TextRange[], index: number) =>
+export const containsIndex = (ranges: TextRange[], index: number) =>
   ranges.some(range => index >= range.start && index < range.end)
 
 /** `containsIndex` for a scan that asks in ascending order: each range is
@@ -135,9 +135,9 @@ function inlineCodeRanges(text: string, fenced: TextRange[]) {
 }
 
 /** The spans of `text` Markdown renders as code — fenced blocks plus inline
- *  spans. A URL inside one is verbatim payload (a stack trace, a log line, a
+ *  spans. A URL or path inside one is verbatim payload (a stack trace, a log line, a
  *  command), not prose to chip, so the recognizer must leave it alone. */
-function markdownCodeRanges(text: string) {
+export function markdownCodeRanges(text: string) {
   const fenced = fencedCodeRanges(text)
 
   return [...fenced, ...inlineCodeRanges(text, fenced)]

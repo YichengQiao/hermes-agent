@@ -602,10 +602,11 @@ def _ensure_compressed_keeps_last_assistant_reply(
     if not missing_runs:
         return None
 
-    # When only the handoff survived, reserve the follow-up before pricing old tool rounds.
-    # Otherwise the user anchor can land between a replayed result and its closing answer.
+    # Reserve the request before pricing replay. At idle the reply has no followers,
+    # so it goes after its request even when only the closing answer fits.
     if (compressed and isinstance(compressed[-1], dict) and compressed[-1].get("role") == "user"
-            and is_compaction_summary_message(compressed[-1]) and _is_real_user_message(original_messages[-1])):
+            and is_compaction_summary_message(compressed[-1])
+            and (span_end == len(original_messages) - 1 or _is_real_user_message(original_messages[-1]))):
         _ensure_compressed_has_user_turn(original_messages, compressed)
 
     rough_in = estimate_messages_tokens_rough(original_messages)

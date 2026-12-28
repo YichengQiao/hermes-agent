@@ -280,6 +280,30 @@ class TestEngineDropsReplyEndToEnd:
         display = conversation(db, sid, ConversationRequest(view=TranscriptView.DISPLAY))
         assert [m["tool_call_id"] for m in display if m["role"] == "tool"] == ["previous", *active]
 
+    @pytest.mark.parametrize("large", [False, True], ids=["whole-round", "closing-answer-only"])
+    def test_idle_fold_keeps_the_answer_after_its_request(self, tmp_path, large):
+        """An idle fold must not turn an answered request into a pending one."""
+        call, report = _tool_chain("previous")
+        call["content"], report["content"] = "Reading the report.", "x" * (60000 if large else 9000)
+        request = "Summarize the report."
+        fold = [{"role": "user", "content": SUMMARY_PREFIX + "Report"}]
+        tail = [("user", "q" * 40000), ("assistant", "Ready."), ("user", request), call, report]
+        db, sid, messages, agent = _seed(tmp_path, tail, fold, FOLLOWER)
+        messages.pop()  # No follow-up has arrived.
+        agent.context_compressor.threshold_tokens = 5500
+        agent._retain_seeded_system_prompt = True
+        agent._cached_system_prompt, agent.tools = "sys", []
+
+        out = _compress(agent, messages)
+        for rows in (out, conversation(db, sid)):
+            assert rows[1]["content"] == request
+            assert rows[-1]["content"].strip() == REPLY.strip()
+            assert [m["role"] for m in rows[2:-1]] == ([] if large else ["assistant", "tool"])
+        display = conversation(db, sid, ConversationRequest(view=TranscriptView.DISPLAY))
+        assert [m["tool_call_id"] for m in display if m["role"] == "tool"] == ["previous"]
+        assert _count_reply(display) == 1
+        assert [m.get("content") for m in display].count(request) == 1
+
     @pytest.mark.parametrize("large", [False, True], ids=["fits", "requires-user-headroom"])
     def test_summary_only_fold_reserves_the_follow_up_before_replay(self, tmp_path, large):
         """A restored request belongs after the previous answer, even when the engine kept neither."""

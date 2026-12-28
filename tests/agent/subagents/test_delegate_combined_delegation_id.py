@@ -102,6 +102,23 @@ def _batch(live_deleg_id):
     )
 
 
+def test_receipt_explains_how_to_reuse_a_child_only_where_supported(monkeypatch):
+    from agent import runtime_session_store
+
+    batch = _batch("deleg_one")
+    batch.children[0][2]._subagent_id = "sa-one"
+    units = [(batch, batch.live_deleg_id)]
+    receipt = _dispatched_payload(batch, units)
+    assert receipt["subagent_ids"] == ["sa-one"]
+    assert "action='continue'" in receipt["control_hint"]
+    assert "subagent_id" in receipt["control_hint"] and "message" in receipt["control_hint"]
+
+    monkeypatch.setattr(runtime_session_store, "_worker_process", True)
+    worker = _dispatched_payload(batch, units)
+    assert "continue" not in worker["control_hint"]
+    assert "action='steer'" in worker["control_hint"]
+
+
 def test_combined_result_names_the_live_delegation_id(monkeypatch):
     monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     monkeypatch.setattr("agent.subagents.child_run._get_worktree_isolation", lambda: False)

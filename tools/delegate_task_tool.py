@@ -4,6 +4,7 @@ model-sent call and the registration. ``agent.subagents.spawn.delegate_task`` do
 from typing import Any
 
 from agent.subagents import config as delegate_tool_config
+from agent.subagents.continuation import CONTINUE_HINT, is_managed_worker
 from agent.subagents.spawn import delegate_task
 from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth, _get_orchestrator_enabled
 from tools.delegate_tool_tasks import _MAX_TASK_IMAGES
@@ -17,7 +18,7 @@ def check_delegate_requirements() -> bool:
 
 # ── OpenAI function-calling schema ──────────────────────────────────────────
 
-def _build_top_level_description(*, independent_completions=None) -> str:
+def _build_top_level_description(*, independent_completions=None, allow_continue=True) -> str:
     """delegate_task description: ONLY guidance stated nowhere else in the schema
     (limits live in the 'tasks' parameter description, rebuilt per get_definitions())."""
     try:
@@ -39,7 +40,8 @@ def _build_top_level_description(*, independent_completions=None) -> str:
     if independent_completions is None:
         independent_completions = _get_independent_completions()
     delivery = _DELIVERY_INDEPENDENT if independent_completions else _DELIVERY_JOINED
-    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + _DESCRIPTION_TAIL
+    followup = CONTINUE_HINT + "\n\n" if allow_continue else ""
+    return _DESCRIPTION_HEAD.format(delivery=delivery, followup=followup) + restrictions_rule + _DESCRIPTION_TAIL
 
 # The independent variant states the dispatch-time choice and its cost: a parent that meant to answer once but left
 # tasks ungrouped is woken per result and spends a filler turn on each.
@@ -62,7 +64,7 @@ _ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results 
 _DESCRIPTION_HEAD = (
     "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final "
     "summary returns to you.\n\n"
-    + _DESCRIPTION_DELIVERY +
+    + _DESCRIPTION_DELIVERY + "{followup}"
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
     "DO NOT USE FOR (use these instead):\n"
     "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
@@ -94,6 +96,10 @@ def _build_dynamic_schema_overrides() -> dict:
     overrides_params = {**DELEGATE_TASK_SCHEMA["parameters"]}
     # Copy properties so the static schema dict is never mutated.
     overrides_params["properties"] = {k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()}
+    allow_continue = not is_managed_worker()
+    if not allow_continue:
+        action = overrides_params["properties"]["action"]
+        action["enum"] = [name for name in action["enum"] if name != "continue"]
     tasks = overrides_params["properties"]["tasks"]
     tasks["maxItems"] = _get_max_concurrent_children()
     if independent_completions:
@@ -110,7 +116,9 @@ def _build_dynamic_schema_overrides() -> dict:
     if extra_params:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
-    description = _build_top_level_description(independent_completions=independent_completions)
+    description = _build_top_level_description(
+        independent_completions=independent_completions, allow_continue=allow_continue,
+    )
     return {
         "description": f"{description}\n{addendum}" if addendum else description,
         "parameters": overrides_params,
@@ -185,20 +193,18 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
             # delegations always run in the background. Unadvertised; do not re-add.
             "action": _p(
                 "string",
-                "Live control of running children: "
+                "Child controls: "
                 "'list' = ids/goals/status/transcripts; 'steer' = queue "
                 "course-correction text into one child without stopping it; 'stop' = end one child "
-                "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
-                "it resumes its own conversation and returns like a spawn. "
+                "early (partial result still returns). "
                 "Control actions return immediately; tasks are ignored unless spawning.",
                 enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p("string", "ID from the spawn response or action='list'. Required to target a child."),
             "message": _p(
                 "string",
-                "Required for action='steer': the course correction, delivered to the child as a user "
-                "message after its current tool calls. Be directive and specific. "
-                "For 'continue': the child's next instruction.",
+                "Instruction for the child. For 'steer', a required course correction delivered as a user "
+                "message after its current tool calls. Be directive and specific.",
             ),
         },
         "required": [],
@@ -214,7 +220,7 @@ def oneshot_delegate_function(function: dict) -> dict:
     (agent/oneshot_footprint.py): its children are joined inside the call, so ``action`` list/steer/stop never has a
     running child to reach, ``group`` never changes delivery, and the background-delivery paragraph never applies.
     The handler still accepts those arguments."""
-    description = function.get("description") or ""
+    description = (function.get("description") or "").replace(CONTINUE_HINT + "\n\n", "")
     for delivery in (_DELIVERY_INDEPENDENT, _DELIVERY_JOINED):
         description = description.replace(_DESCRIPTION_DELIVERY.format(delivery=delivery), _ONESHOT_DESCRIPTION_DELIVERY)
     params = function["parameters"]

@@ -255,10 +255,23 @@ def test_one_shot_sessions_are_not_offered_continue():
     from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides, oneshot_delegate_function
 
     full = {**DELEGATE_TASK_SCHEMA, **_build_dynamic_schema_overrides()}
+    assert "action='continue'" in full["description"]
     assert "continue" in full["parameters"]["properties"]["action"]["enum"]
     oneshot = oneshot_delegate_function(full)
     assert "action" not in oneshot["parameters"]["properties"]
-    assert "continue" not in json.dumps(oneshot["parameters"])
+    assert "continue" not in json.dumps(oneshot)
+
+
+def test_worker_keeps_live_controls_without_offering_continue(monkeypatch):
+    from agent import runtime_session_store
+    from tools.registry import registry
+
+    interactive = registry.get_definitions({"delegate_task"})[0]["function"]
+    monkeypatch.setattr(runtime_session_store, "_worker_process", True)
+    worker = registry.get_definitions({"delegate_task"})[0]["function"]
+    assert worker["parameters"]["properties"]["action"]["enum"] == ["spawn", "list", "steer", "stop"]
+    assert "continue" not in json.dumps(worker)
+    assert "continue" in interactive["parameters"]["properties"]["action"]["enum"]
 
 
 def test_one_shot_sessions_refuse_continue_without_consuming_it(monkeypatch):

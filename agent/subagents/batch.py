@@ -452,9 +452,8 @@ _BACKGROUND_NOTES = {
         "poll transcripts or artifacts to wait for them."
     ),
     "control_hint": (
-        "While a child runs you can orchestrate it live with this same tool: delegate_task(action='list') to see live "
-        "children, action='steer' with subagent_id + message to redirect one, action='stop' with subagent_id to end "
-        "one early."
+        "Use action='list' to see running children, action='steer' with subagent_id and message to redirect one, "
+        "or action='stop' with subagent_id to end one early."
     ),
     "live_transcripts_hint": (
         "Each subagent streams a human-readable transcript of its operations to the file listed above (append-only, "
@@ -479,8 +478,11 @@ def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
         ]
     sids = [getattr(c, "_subagent_id", None) for (_, _, c) in running]
     if any(isinstance(s, str) and s for s in sids):
+        from agent.subagents.continuation import CONTINUE_HINT, is_managed_worker
         payload["subagent_ids"] = sids
         payload["control_hint"] = _BACKGROUND_NOTES["control_hint"]
+        if not is_managed_worker(batch.parent_agent):
+            payload["control_hint"] += " " + CONTINUE_HINT
     if batch.refused:
         payload["refused"] = batch.refused
     if batch.live_paths and show_transcript_paths():

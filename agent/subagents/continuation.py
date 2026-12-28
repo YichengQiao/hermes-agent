@@ -24,6 +24,11 @@ from tools.registry import tool_error
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
 
+CONTINUE_HINT = (
+    "Keep each subagent_id. After completion, resume its conversation with action='continue', the same "
+    "subagent_id and only the new instruction in message."
+)
+
 _NOT_FOUND = (
     "No finished subagent '{sid}' in this conversation's spawn tree can be continued (unknown id, not yours, or no "
     "longer retained). Spawn a new task instead."
@@ -94,15 +99,19 @@ def effect_fence_note(store: Any, sid: str, owner: str, session_id: str, *, home
     return fence_note(reconcile(sid, owner, session_id, _conversation(store, session_id, repair=False), home=home))
 
 
+def is_managed_worker(parent_agent: Any = None) -> bool:
+    """Managed workers reserve child rows through their owner and cannot resume them."""
+    from agent.runtime_session_store import RuntimeSessionStore, is_worker_process
+    return is_worker_process() or isinstance(getattr(parent_agent, "_session_db", None), RuntimeSessionStore)
+
+
 def _refusal(parent_agent: Any) -> Optional[str]:
     from agent.oneshot_footprint import agent_is_oneshot
-    from agent.runtime_session_store import RuntimeSessionStore, is_worker_process
     from agent.subagents.registry import is_spawn_paused
     if agent_is_oneshot(parent_agent):
         # The same frozen fact that strips live control from its schema: its children are joined inside the call.
         return "action='continue' is unavailable in one-shot sessions. Spawn a new task instead."
-    if is_worker_process() or isinstance(getattr(parent_agent, "_session_db", None), RuntimeSessionStore):
-        # A managed worker reserves every child's row through its owner; resuming one is not supported there.
+    if is_managed_worker(parent_agent):
         return "action='continue' is unavailable in managed worker sessions. Spawn a new task instead."
     if is_spawn_paused():
         return ("Delegation spawning is paused. Clear the pause via the TUI (`p` in /agents) or the "

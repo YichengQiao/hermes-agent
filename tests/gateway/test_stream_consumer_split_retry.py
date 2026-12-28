@@ -27,18 +27,23 @@ def _make_adapter(handler):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refuse_call", [0, 1, 2])
-async def test_split_first_send_retries_rate_limited_head_in_place(refuse_call):
+@pytest.mark.parametrize("no_id", [None, "w000", "w136", "all"], ids=["ids", "first-no-id", "second-no-id", "no-ids"])
+async def test_split_first_send_retries_rate_limited_head_in_place(refuse_call, no_id):
     expected, text = _long_words()
     attempts: list[str] = []
     received: list[str] = []
+    reply_targets = []
 
     async def send(chat_id, content, **kwargs):
         words = [w for w in content.split() if w.startswith("w")]
+        reply_targets.append(kwargs.get("reply_to"))
         reject = len(attempts) + 1 == refuse_call
         attempts.append(words[0] + ("-" if reject else "+"))
         if reject:
             return SendResult(success=False, error="Too many requests", retry_after=0.001)
         received.extend(words)
+        if no_id in (words[0], "all"):
+            return SendResult(success=True)
         return SendResult(success=True, message_id=str(len(attempts)))
 
     consumer = GatewayStreamConsumer(_make_adapter(send), "chat", StreamConsumerConfig())
@@ -47,6 +52,8 @@ async def test_split_first_send_retries_rate_limited_head_in_place(refuse_call):
     await consumer.run()
 
     assert received == expected
+    assert "__no_edit__" not in reply_targets
+    assert consumer.delivered_final_matches(text) is True
     assert consumer.final_response_sent is True
     assert consumer.final_content_delivered is True
     if refuse_call == 0:
@@ -61,10 +68,11 @@ async def test_split_first_send_retries_rate_limited_head_in_place(refuse_call):
 @pytest.mark.parametrize(
     "failure",
     [
+        SendResult(success=True, raw_response={"skipped": True}),
         SendResult(success=False, error="Forbidden", raw_response={"permanent": True}),
         SendResult(success=False, error="Too many requests", retry_after=0.001),
     ],
-    ids=["permanent", "exhausted_retry"],
+    ids=["skipped", "permanent", "exhausted_retry"],
 )
 async def test_split_first_send_failure_on_second_head_drops_confirmed_prefix(failure):
     _expected, text = _long_words()

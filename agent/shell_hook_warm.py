@@ -60,10 +60,11 @@ class _Lost(Exception):
 
 
 class _Worker:
-    def __init__(self, python: str, env: dict[str, str], popen_kwargs: dict[str, Any]) -> None:
+    def __init__(self, python: str, env: dict[str, str], popen_kwargs: dict[str, Any], startup_dir: str) -> None:
+        self.startup_dir = startup_dir
         # detached-spawn: ok — pooled hook runner; a timed-out job kills its whole tree (kill_process_tree)
         self.proc = subprocess.Popen([python, _WORKER_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=env, cwd=os.path.dirname(_WORKER_SCRIPT),
+                                     stderr=subprocess.DEVNULL, env=env, cwd=startup_dir,
                                      **popen_kwargs)
         self.ready = False
         self._replies: queue.SimpleQueue = queue.SimpleQueue()
@@ -124,19 +125,29 @@ def _eligible(argv: list[str]) -> bool:
             and _opted_in(argv[1]))
 
 
-def _take(key: tuple) -> Optional[_Worker]:
-    dead = []
+def _startup_dir(env: dict[str, str], cwd: str) -> str:
+    # Python resolves relative PYTHONPATH entries (including empty components) before the
+    # worker can chdir for a job. Absolute paths let one worker serve different projects.
+    paths = env.get("PYTHONPATH")
+    if paths and any(not os.path.isabs(path) for path in paths.split(os.pathsep)):
+        return cwd
+    return os.path.dirname(_WORKER_SCRIPT)
+
+
+def _take(key: tuple, startup_dir: str) -> Optional[_Worker]:
+    stale = []
     worker = None
     with _pool_lock:
         idle = _pool.get(key, [])
         while idle and worker is None:
             candidate = idle.pop()
-            if candidate.proc.poll() is None:
+            if candidate.proc.poll() is None and candidate.startup_dir == startup_dir:
                 worker = candidate
             else:
-                dead.append(candidate)
-    for candidate in dead:
-        candidate.kill()
+                stale.append(candidate)
+    # Retire mismatches instead of keeping a pool of processes for every directory visited.
+    for candidate in stale:
+        candidate.close()
     return worker
 
 
@@ -186,11 +197,12 @@ def run(argv: list[str], stdin_json: str, timeout: float, env: dict[str, str],
     deadline = t0 + timeout
     result: dict[str, Any] = {"returncode": None, "stdout": "", "stderr": "", "timed_out": False,
                               "elapsed_seconds": 0.0, "error": None}
-    worker = _take(key)
+    startup_dir = _startup_dir(env, cwd)
+    worker = _take(key, startup_dir)
     try:
         if worker is None:
             try:
-                worker = _Worker(argv[0], env, popen_kwargs)
+                worker = _Worker(argv[0], env, popen_kwargs, startup_dir)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 logger.debug("warm shell hook runner did not start (%s); starting the hook directly", exc)
                 return None

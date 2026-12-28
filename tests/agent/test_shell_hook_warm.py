@@ -127,6 +127,31 @@ def test_jobs_see_their_own_environment_and_folder(tmp_path, monkeypatch):
     assert runs[1][1]["stdout"].startswith(f"None {other} {other}")
 
 
+@pytest.mark.parametrize("entry", ["src", ""])
+def test_relative_pythonpath_follows_the_project(tmp_path, monkeypatch, entry):
+    """The same hook imports a different helper in each project, as a fresh Python would."""
+    script = _hook(tmp_path / "hook.py", """
+        import os, project_rules
+        print(project_rules.NAME, os.environ["PYTHONPATH"])
+    """)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "project_rules.py").write_text("NAME = 'shared'")
+    pythonpath = os.pathsep.join([entry, str(shared)])
+    monkeypatch.setenv("PYTHONPATH", pythonpath)
+    for project in ("first", "second"):
+        folder = tmp_path / project
+        (folder / entry).mkdir(parents=True)
+        (folder / entry / "project_rules.py").write_text(f"NAME = {project!r}")
+        monkeypatch.chdir(folder)
+        cold, warm = _both(monkeypatch, _spec(script))
+        assert cold["returncode"] == 0 and cold["stdout"].strip() == f"{project} {pythonpath}"
+        assert warm == cold
+        [worker] = _idle_workers()
+        assert _fire(_spec(script)) == cold
+        assert _idle_workers() == [worker]
+
+
 def test_one_worker_serves_consecutive_hooks(tmp_path):
     script = _hook(tmp_path / "pid.py", "import os\nprint(os.getpid())\n")
     pids = {_fire(_spec(script), "{}")["stdout"] for _ in range(3)}

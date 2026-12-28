@@ -202,7 +202,8 @@ def test_short_attachment_names_are_usable_and_stable_after_replay(tmp_path):
     rebuilt = _rebuilt_request(tmp_path, [live])[0]
     outgoing = copy.deepcopy(live)
     shorten_attachment_notes([outgoing, rebuilt])
-    assert outgoing["content"] == rebuilt["content"] and str(path) in str(live)
+    assert outgoing["content"] == rebuilt["content"]
+    assert str(path) in live["content"][0]["text"]
     hint = outgoing["content"][0]["text"].split("[Image attached at: ")[1].split("]")[0]
     alias = Path(hint)
     assert alias.is_absolute() and alias.read_bytes() == _PNG and alias.suffix == ".png"

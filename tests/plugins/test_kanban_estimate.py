@@ -46,9 +46,9 @@ def client(kanban_home):
     return TestClient(app)
 
 
-def _fake_resp(content: str, model: str = "aux-mini"):
+def _fake_resp(content: str, model: str = "aux-mini", *, finish_reason="stop"):
     msg = types.SimpleNamespace(content=content)
-    return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model)
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason=finish_reason)], model=model)
 
 
 def test_estimate_parses_model_json(client, monkeypatch):
@@ -70,13 +70,49 @@ def test_estimate_parses_model_json(client, monkeypatch):
     assert body["model"] == "aux-mini"
 
 
+def test_estimate_leaves_room_for_reasoning(client, monkeypatch):
+    import agent.auxiliary_client as aux
+
+    def reasoning_reply(**kwargs):
+        # The first 300 completion tokens went to reasoning. A complete
+        # answer is still usable if its final token hits the limit.
+        text = '{"est_tokens": 42000, "complexity": "M"}' if kwargs["max_tokens"] >= 320 else ""
+        return _fake_resp(text, finish_reason="length")
+
+    monkeypatch.setattr(aux, "call_llm", reasoning_reply)
+    body = client.post("/api/plugins/kanban/estimate", json={"title": "refactor"}).json()
+    assert body["ok"] is True
+    assert body["est_tokens"] == 42000
+
+
+@pytest.mark.parametrize(("content", "finish_reason", "reason"), [
+    ("", "length", "output limit"),
+    ('{"rationale": "partial answer', "length", "output limit"),
+    ("  ", "stop", "empty"),
+])
+def test_estimate_explains_missing_answer(client, monkeypatch, caplog, content, finish_reason, reason):
+    import agent.auxiliary_client as aux
+
+    monkeypatch.setattr(aux, "call_llm", lambda **kw: _fake_resp(content, finish_reason=finish_reason))
+    task_id = client.post("/api/plugins/kanban/tasks", json={"title": "private task"}).json()["task"]["id"]
+    caplog.clear()
+    body = client.post(f"/api/plugins/kanban/tasks/{task_id}/estimate").json()
+    assert body["ok"] is False
+    assert reason in body["reason"]
+    assert reason in caplog.text
+    assert "private task" not in caplog.text
+    assert "partial answer" not in caplog.text
+
+
 def test_estimate_tolerates_unparseable_reply(client, monkeypatch):
     task_id = client.post("/api/plugins/kanban/tasks", json={"title": "vague"}).json()["task"]["id"]
 
     import agent.auxiliary_client as aux
     monkeypatch.setattr(aux, "call_llm", lambda **kw: _fake_resp("I cannot estimate this, sorry."))
 
-    assert client.post(f"/api/plugins/kanban/tasks/{task_id}/estimate").json()["ok"] is False
+    body = client.post(f"/api/plugins/kanban/tasks/{task_id}/estimate").json()
+    assert body["ok"] is False
+    assert "could not parse" in body["reason"]
 
 
 def test_estimate_unknown_task_404(client):

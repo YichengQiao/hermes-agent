@@ -804,6 +804,7 @@ export interface ReloadPlan {
   /** Original persisted text of the turn — the durable-row-id content key. */
   sourceText: string
   /** New admission replacing a free-limit refusal, not another candidate answer. */
+  replacesFailure: boolean
   submissionId?: string
   text: string
   /** The source user turn's `@file:` / `@image:` refs, resent with the prompt. */
@@ -830,19 +831,40 @@ function userPromptAt(messages: ChatMessage[], index: number): ChatMessage | und
   return message?.role === 'user' ? message : undefined
 }
 
-/** The user turn to re-run for a reload from `parentId` (or the last turn). */
-function reloadSubmissionId(
+function reloadReplacesFailure(
   targetAssistant: ChatMessage | undefined,
   messages: ChatMessage[],
   userIndex: number,
   isFailedTurn: boolean
-): string | undefined {
-  const replacesFailure =
+): boolean {
+  return (
     (isFailedTurn && Boolean(messages[userIndex]?.submissionId)) ||
     targetAssistant?.errorSurface?.code === 'free_plan_limit' ||
     isAdmittedFailedTurn(messages, userIndex)
+  )
+}
 
-  return replacesFailure ? randomUuid() : undefined
+function replacementSubmissionId(source: ChatMessage, replacesFailure = false): string | undefined {
+  return replacesFailure || source.rowId !== undefined || source.submissionId ? randomUuid() : undefined
+}
+
+/** Keep the cut address on the plan. The replacement is a new send, even
+ * when it has exactly the same text and attachments as the archived row. */
+function replacementPrompt(source: ChatMessage, submissionId: string): ChatMessage {
+  return {
+    ...source,
+    id: `user-${submissionId}`,
+    messageUid: undefined,
+    parts: source.parts.map(part => ({
+      ...part,
+      sourceRowArchived: undefined,
+      sourceRowId: undefined,
+      sourceSessionId: undefined
+    })),
+    rowId: undefined,
+    submissionId,
+    submissionIds: undefined
+  }
 }
 
 export function planReload(messages: ChatMessage[], parentId: null | string): null | ReloadPlan {
@@ -878,10 +900,12 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
   // Failed turn: the user msg never reached the gateway, so any truncation
   // address would mis-aim (#86573/#86623) — resubmit plainly instead.
   const isFailedTurn = isFailedUserTurn(messages, userIndex)
-  const submissionId = reloadSubmissionId(targetAssistant, messages, userIndex, isFailedTurn)
+  const replacesFailure = reloadReplacesFailure(targetAssistant, messages, userIndex, isFailedTurn)
+  const submissionId = replacementSubmissionId(userMessage, replacesFailure)
 
   return {
     branchGroupId: targetAssistant?.branchGroupId ?? branchGroupForUser(userMessage),
+    replacesFailure,
     confirmDeepTruncate: false,
     // Gateway history persists attachment refs inline before the prompt, while
     // the hydrated bubble carries them in `attachmentRefs`. Rebuild that wire
@@ -948,23 +972,13 @@ async function confirmIfDeepCut<P extends { truncateOrdinal: number | undefined 
 export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPlan): ClientSessionState {
   const nextTurnIndex = state.messages.findIndex((m, i) => i > plan.userIndex && startsTurn(m))
   const end = nextTurnIndex < 0 ? state.messages.length : nextTurnIndex
-  // The rewind archives the refused user row and its error. The new prompt
-  // needs the SAME optimistic identity as the new wire submission; keeping
-  // the old rowId makes a refresh correctly see *two different* prompts.
   const messages = state.messages.slice(0, plan.userIndex + 1)
 
   if (plan.submissionId) {
-    messages[plan.userIndex] = {
-      ...messages[plan.userIndex],
-      id: `user-${plan.submissionId}`,
-      rowId: undefined,
-      submissionId: plan.submissionId
-    }
-  } else {
-    const target = messages[plan.userIndex]
-    if (target && target.rowId === undefined && target.submissionId) {
-      messages[plan.userIndex] = { ...target, submissionId: undefined }
-    }
+    messages[plan.userIndex] = replacementPrompt(messages[plan.userIndex], plan.submissionId)
+  }
+
+  if (!plan.replacesFailure) {
     for (let i = plan.userIndex + 1; i < end; i++) {
       const m = state.messages[i]
       messages.push(m.role === 'assistant' ? { ...m, branchGroupId: plan.branchGroupId, hidden: true } : m)
@@ -976,7 +990,7 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
     busy: true,
     interrupted: false,
     messages,
-    pendingBranchGroup: plan.submissionId ? null : plan.branchGroupId,
+    pendingBranchGroup: plan.replacesFailure ? null : plan.branchGroupId,
     sawAssistantPayload: false,
     // Arm the turn clock with the optimistic busy. The clock is what bounds
     // the no-payload settle gate's pre-start hold (#86795): an armed turn
@@ -1047,13 +1061,11 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
       ? visibleUserOrdinal(messages, sourceIndex)
       : target.userOrdinal
 
-  const submissionId = source.rowId === undefined && source.submissionId ? randomUuid() : undefined
+  const submissionId = replacementSubmissionId(source)
 
   return {
     ...sourceAttachmentRefs(source),
-    ...(submissionId
-      ? { restoredMessage: { ...source, id: `user-${submissionId}`, submissionId }, submissionId }
-      : {}),
+    ...(submissionId ? { restoredMessage: replacementPrompt(source, submissionId), submissionId } : {}),
     sourceIndex,
     sourceText: sourceText || text,
     text,
@@ -1106,13 +1118,12 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
   // Failed turn: the optimistic user msg never reached the gateway, so a
   // truncate-by-ordinal would 422 — resubmit plainly instead.
   const isFailedTurn = isFailedUserTurn(messages, sourceIndex)
-  const submissionId = source.rowId === undefined && source.submissionId ? randomUuid() : undefined
+  const submissionId = replacementSubmissionId(source)
 
   return {
     ...sourceAttachmentRefs(source),
     editedMessage: {
-      ...source,
-      ...(submissionId ? { id: `user-${submissionId}`, submissionId } : {}),
+      ...(submissionId ? replacementPrompt(source, submissionId) : source),
       parts: [textPart(text)]
     },
     isFailedTurn,

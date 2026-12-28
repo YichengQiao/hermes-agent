@@ -196,13 +196,13 @@ def agent():
 
 
 def _run_marathon_turn(
-    agent, n_tool_iterations: int, *, provider_prompt_tokens: int | None
+    agent, n_tool_iterations: int, *, provider_prompt_tokens: int | None, final_error: Exception | None = None
 ):
     """Drive one turn of ``n_tool_iterations`` oversized tool results."""
     responses = [
         _tool_response(i, provider_prompt_tokens) for i in range(n_tool_iterations)
     ]
-    responses.append(_stop_response(provider_prompt_tokens))
+    responses.append(final_error if final_error is not None else _stop_response(provider_prompt_tokens))
     agent.client.chat.completions.create.side_effect = responses
 
     compress_calls = []
@@ -278,3 +278,21 @@ class TestCompressionBudgetRefund:
             "without provider-confirmed headroom the per-turn cap must hold; "
             f"got {len(compress_calls)} compactions"
         )
+
+    @pytest.mark.parametrize(("status", "message", "label"), [
+        (400, "prompt is too long: 250000 tokens", "Context overflow"),
+        (413, "Request Entity Too Large", "HTTP 413"),
+    ])
+    def test_rejection_reports_budget_spent_before_the_request(self, agent, caplog, status, message, label):
+        """Earlier compactions used the budget. No compression runs after rejection."""
+        error = Exception(message)
+        error.status_code = status
+        result, compress_calls = _run_marathon_turn(
+            agent, n_tool_iterations=4, provider_prompt_tokens=None, final_error=error,
+        )
+
+        assert result["failed"] is True
+        assert agent.client.chat.completions.create.call_count == 5
+        assert len(compress_calls) == agent.max_compression_attempts == 3
+        assert f"{label}: skipping compression" in caplog.text
+        assert "attempts_exhausted:3" in caplog.text

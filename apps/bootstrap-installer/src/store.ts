@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { atom, computed } from 'nanostores'
 
 import { settleLaunch } from './lib/launch'
+import { requestStart } from './lib/start'
 
 /*
  * Bootstrap state store — single source of truth for installer screens.
@@ -304,14 +305,7 @@ export async function initialize(): Promise<void> {
         break
 
       case 'failed':
-        $bootstrap.set({
-          ...cur,
-          status: 'failed',
-          error: payload.error,
-          currentStage: null
-        })
-        $route.set('failure')
-
+        showFailure(payload.error)
         break
     }
   })
@@ -328,6 +322,18 @@ export async function initialize(): Promise<void> {
 // Actions
 // ---------------------------------------------------------------------------
 
+function showFailure(error: string): void {
+  $bootstrap.set({ ...$bootstrap.get(), status: 'failed', error, currentStage: null })
+  $route.set('failure')
+}
+
+async function startRun(start: () => Promise<void>): Promise<void> {
+  // A retry clears the previous run before Rust can send the new manifest.
+  $bootstrap.set(INITIAL)
+  $route.set('progress')
+  await requestStart(start, showFailure)
+}
+
 export async function startInstall(opts?: { branch?: string }): Promise<void> {
   const fake = fakeMode()
 
@@ -337,19 +343,17 @@ export async function startInstall(opts?: { branch?: string }): Promise<void> {
     return
   }
 
-  // Reset before kicking off so a retry from the failure screen clears
-  // the previous run's state.
-  $bootstrap.set(INITIAL)
-  $route.set('progress')
-  await invoke('start_bootstrap', {
-    args: {
-      commit: null,
-      branch: opts?.branch ?? null,
-      include_desktop: true,
-      hermes_home: null,
-      install_gateway_service: $installGatewayService.get()
-    }
-  })
+  await startRun(() =>
+    invoke('start_bootstrap', {
+      args: {
+        commit: null,
+        branch: opts?.branch ?? null,
+        include_desktop: true,
+        hermes_home: null,
+        install_gateway_service: $installGatewayService.get()
+      }
+    })
+  )
 }
 
 export async function startUpdate(): Promise<void> {
@@ -359,12 +363,7 @@ export async function startUpdate(): Promise<void> {
     return
   }
 
-  // Update is driven by the desktop handing off (Hermes-Setup.exe --update);
-  // there's no welcome click. Reset + jump straight to progress, then let the
-  // Rust side stream the synthetic update manifest.
-  $bootstrap.set(INITIAL)
-  $route.set('progress')
-  await invoke('start_update')
+  await startRun(() => invoke('start_update'))
 }
 
 export async function cancelInstall(): Promise<void> {

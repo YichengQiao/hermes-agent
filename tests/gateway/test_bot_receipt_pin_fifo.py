@@ -114,3 +114,44 @@ async def test_a_delivery_waits_behind_an_unresolved_legacy_pin(bot, monkeypatch
     await deliver(bot.connection, dict(id=THIRD, profile='default', message='fresh'))
     assert 'bot:' + OTHER not in _rows(bot)
     assert (_status(bot, KEY), _status(bot, OTHER)) == ('ambiguous', 'queued')
+
+
+@pytest.mark.asyncio
+async def test_delivery_skips_unchanged_terminal_files_but_migrates_a_replacement(bot, monkeypatch):
+    """A warm migration must still see old names reused by a legacy writer (#177650)."""
+    from pathlib import Path
+
+    from bots.live_delivery import _locked, _write
+    from gateway.session_bot import deliver
+    from gateway.session_bot_mailbox import read_receipt, scan_receipts
+
+    bot.authority._schedule = lambda ref: None
+    history = {f'{i:032x}': status for i, status in enumerate(['settled', 'failed', 'cancelled'] * 4)}
+    with _locked(bot.home) as root:
+        for key, status in history.items():
+            _write(root / f'{key}.json', dict(delivery_id=key, status=status, admission_id='old-' + key,
+                                              profile_home=str(bot.home.resolve()), session_id=bot.chat,
+                                              principal_id=bot.connection.actor.subject, message='old'))
+    await deliver(bot.connection, dict(id=KEY, profile='default', message='first'))
+
+    replaced = next(iter(history))
+    _legacy(bot, replaced, 1, 'from a legacy writer')
+    reads = []
+    read_text = Path.read_text
+
+    def observe(path, *args, **kwargs):
+        if path.parent == root and path.stem in history:
+            reads.append(path.stem)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', observe)
+    await deliver(bot.connection, dict(id=OTHER, profile='default', message='next'))
+    assert _rows(bot) == ['bot:' + KEY, 'bot:' + replaced, 'bot:' + OTHER]
+    assert set(reads) == {replaced}
+
+    # Migration must not hide receipts from exact lookups or full recovery scans.
+    key = f'{1:032x}'
+    _, receipt = await read_receipt(bot.home, key)
+    assert receipt['status'] == history[key]
+    _, records = await scan_receipts(bot.home)
+    assert history.keys() <= {record['delivery_id'] for _, record in records}

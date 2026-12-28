@@ -79,11 +79,29 @@ def _warn_malformed(path, problem):
     logging.getLogger(__name__).warning("Skipping malformed Bot mailbox receipt %s (%s)", path, problem)
 
 
-def _scan_records(root, pins=None):
+def _receipt_stamp(path):
+    """Identify unchanged files across atomic replacements and in-place edits."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None  # Let the ordinary read handle a missing or unreadable file.
+    return path.name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _scan_records(root, pins=None, terminal_files=None):
     """Bulk mailbox scan: isolate unreadable/malformed records; exact-id reads still fail closed.
     An owner scan passes ``pins``: pre-admission pins land there with their mtime, unwarned, since
     only the owner can tell whether their admission committed (``_scan_owner_receipts``)."""
+    # Only migration can skip terminal records. Startup reconciles even failed
+    # admissions, and exact reads and full scans must still see the original files.
+    current = set()
     for path in root.glob('*.json'):
+        stamp = None
+        if terminal_files is not None:
+            stamp = _receipt_stamp(path)
+            if stamp is not None and stamp in terminal_files:
+                current.add(stamp)
+                continue
         try:
             record = _read(path)
             problem = None if record is None else _record_shape_error(path, record)
@@ -96,7 +114,13 @@ def _scan_records(root, pins=None):
             _warn_malformed(path, problem)
             continue
         if record is not None:
-            yield path, record
+            if stamp is not None and record['status'] in {'settled', 'failed', 'cancelled'}:
+                current.add(stamp)
+            else:
+                yield path, record
+    if terminal_files is not None:
+        terminal_files.clear()
+        terminal_files.update(current)
 
 
 # An ``_admit`` pins, commits and withdraws under the mailbox lock in well under a second: a
@@ -104,7 +128,7 @@ def _scan_records(root, pins=None):
 _PIN_GRACE_SECONDS = 300
 
 
-async def _scan_owner_receipts(authority, home):
+async def _scan_owner_receipts(authority, home, *, terminal_files=None):
     """The owner's bulk scan, under the mailbox lock ``_admit`` holds. A pre-admission pin past the
     grace window whose ``bot:<key>`` never committed (refused by an older build, a death before the
     commit, a transient refusal on the legacy migration path) is withdrawn as ``_admit`` withdraws
@@ -119,7 +143,7 @@ async def _scan_owner_receipts(authority, home):
     the grace window the pin is requeued and released, and a failed requeue is re-read by the next
     scan (gone, admitted or a ticket again), so the barrier never outlives the pin."""
     pins, barrier = [], None
-    root, records = await scan_receipts(home, pins)
+    root, records = await scan_receipts(home, pins, terminal_files=terminal_files)
     for path, record, mtime in pins:
         key, age, legacy = record['delivery_id'], time.time() - mtime, 'owner' in record
         if (record['profile_home'] != str(home)
@@ -716,7 +740,10 @@ def relay_operation(connection, operation, params):
 async def _migrate(authority, actor, home, root):
     # FIFO: a legacy ticket queued after an unresolved legacy pin waits for that pin's requeue. An
     # owner-state refusal below raises out of the pass, so nothing after the refused ticket runs.
-    root, records, barrier = await _scan_owner_receipts(authority, home)
+    terminal_files = getattr(authority, '_bot_terminal_files', None)
+    if terminal_files is None:
+        terminal_files = authority._bot_terminal_files = set()
+    root, records, barrier = await _scan_owner_receipts(authority, home, terminal_files=terminal_files)
     legacy = [(path, record) for path, record in records
               if record and 'owner' in record and not record.get('admission_id')
               and record['status'] in {'queued', 'claimed'}

@@ -52,6 +52,46 @@ def _write_skill(skills_dir: Path, name: str, body: str = "body") -> Path:
 
 
 
+@pytest.mark.platforms("windows")
+@pytest.mark.parametrize("relative", ["gone", "demo/assets"])
+def test_snapshot_skips_a_dangling_junction_without_losing_it_on_rollback(backup_env, capsys, relative):
+    import _winapi
+
+    from hermes_cli.curator import _cmd_backup
+    from pm.filesystem import is_junction
+
+    cb, skills = backup_env["cb"], backup_env["skills"]
+    demo = _write_skill(skills, "demo") / "SKILL.md"
+    original = demo.read_bytes()
+    target = backup_env["home"] / "target"
+    target.mkdir()
+    link = skills / relative
+    _winapi.CreateJunction(str(target), str(link))
+    moved = target.rename(target.with_name("moved"))
+
+    assert _cmd_backup(None) == 0
+    output = capsys.readouterr().out
+    assert relative in output and "cannot restore" in output
+    snapshot, = cb.list_backups()
+    assert snapshot["skipped_junctions"] == [relative]
+    with tarfile.open(Path(snapshot["path"]) / "skills.tar.gz") as archive:
+        assert archive.extractfile("demo/SKILL.md").read() == original
+        assert relative not in archive.getnames()
+
+    # A partial safety snapshot could not undo staging and removing the live junction.
+    demo.write_bytes(b"changed")
+    for reconnected in (False, True):
+        if reconnected:
+            moved.rename(target)
+        ok, reason, _ = cb.rollback(snapshot["id"])
+        assert not ok and relative in reason
+        assert demo.read_bytes() == b"changed" and is_junction(link)
+        assert cb.list_backups() == [snapshot]
+    link.rename(backup_env["home"] / "aside")
+    assert cb.rollback(snapshot["id"])[0]
+    assert demo.read_bytes() == original
+
+
 def test_snapshot_uniquifies_when_same_second(backup_env, monkeypatch):
     """Two snapshots in the same wallclock second must not clobber each
     other. The module appends a counter to the second snapshot's id."""

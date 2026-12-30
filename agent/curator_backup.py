@@ -25,6 +25,7 @@ from hermes_constants import get_hermes_home
 from agent.skill_utils import is_excluded_skill_path
 from agent.curator import _read_config_section
 from hermes_cli.sizefmt import format_bytes
+from pm.filesystem import is_junction
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +132,8 @@ def _count_skill_files(base: Path) -> int:
         return 0
 
 
-def _write_manifest(dest: Path, reason: str, archive_path: Path, skills_counted: int, cron_info: dict[str, Any]) -> None:
+def _write_manifest(dest: Path, reason: str, archive_path: Path, skills_counted: int, cron_info: dict[str, Any],
+                    skipped_junctions: list[str]) -> None:
     cron_jobs: dict[str, Any] = {"backed_up": bool(cron_info.get("backed_up", False)), "jobs_count": int(cron_info.get("jobs_count", 0))}
     if not cron_info.get("backed_up"):
         cron_jobs["reason"] = cron_info.get("reason", "not captured")
@@ -139,6 +141,8 @@ def _write_manifest(dest: Path, reason: str, archive_path: Path, skills_counted:
         cron_jobs["parse_warning"] = cron_info["parse_warning"]
     manifest = {"id": dest.name, "reason": reason, "created_at": datetime.now(UTC).isoformat(), "archive": archive_path.name,
                 "archive_bytes": archive_path.stat().st_size, "skill_files": skills_counted, "cron_jobs": cron_jobs}
+    if skipped_junctions:
+        manifest["skipped_junctions"] = skipped_junctions
     (dest / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
 
 
@@ -180,10 +184,13 @@ def _sync_snapshot(dest: Path) -> None:
             os.close(fd)
 
 
-def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[set[str]] = None) -> Optional[Path]:
+def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[set[str]] = None,
+                    rollback_omissions: Optional[set[PureWindowsPath]] = None) -> Optional[Path]:
     """Create a tar.gz snapshot of ``~/.hermes/skills/`` and prune old ones. Returns the snapshot dir, or None when
     skipped (disabled, skills dir missing, IO error) — logged at debug so the curator never aborts a pass over a
-    backup failure. ``protect_ids`` survive the prune step (rollback protects its target)."""
+    backup failure. ``protect_ids`` survive the prune step (rollback protects its target). A rollback
+    supplies the target's omissions, even when empty. Its safety snapshot must fail before pruning
+    if staging would remove a dangling junction or a junction the target skipped."""
     if not is_enabled():
         logger.debug("Curator backup disabled by config; skipping snapshot")
         return None
@@ -200,25 +207,47 @@ def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[set[str]] =
     if not _mkdir(dest, "snapshot dir", exist_ok=False):
         return None
 
+    skipped: list[str] = []
+
+    def include(ti: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+        if _excluded_member(ti):
+            return None
+        # tarfile treats a junction as a directory. Filter it before add() recurses,
+        # but only for a missing target. A permission or read error must still abort.
+        if ti.isdir() and is_junction(path := skills / ti.name):
+            if rollback_omissions is not None and PureWindowsPath(ti.name) in rollback_omissions:
+                raise OSError(f"the snapshot omitted junction {ti.name!r}. Move it aside before rollback")
+            try:
+                path.stat()
+            except FileNotFoundError:
+                if rollback_omissions is not None:
+                    raise OSError(f"move dangling junction {ti.name!r} aside before rollback") from None
+                skipped.append(ti.name)
+                return None
+        return ti
+
     archive = dest / _ARCHIVE_NAME
     try:
         with tarfile.open(archive, "w:gz", compresslevel=6) as tf:
             for entry in sorted(skills.iterdir()):
                 if entry.name not in _EXCLUDE_TOP_LEVEL:
                     # arcname relative to skills/ so extraction drops back in cleanly; the filter excludes nested paths too.
-                    tf.add(str(entry), arcname=entry.name, recursive=True,
-                           filter=lambda ti: None if _excluded_member(ti) else ti)
+                    tf.add(str(entry), arcname=entry.name, recursive=True, filter=include)
         # Cron capture is additive and never fails the snapshot; the manifest records whether it happened so rollback can say "no cron data".
-        _write_manifest(dest, reason, archive, _count_skill_files(skills), _backup_cron_jobs_into(dest))
+        _write_manifest(dest, reason, archive, _count_skill_files(skills), _backup_cron_jobs_into(dest), skipped)
         _sync_snapshot(dest)
     except (OSError, tarfile.TarError) as e:
         logger.debug("Curator snapshot failed: %s", e, exc_info=True)
         shutil.rmtree(dest, ignore_errors=True)  # clean up partial snapshot
+        if rollback_omissions is not None:
+            raise
         return None
 
     # A same-second id reuse after a prune (`...Z` next to a surviving `...Z-02`) sorts BELOW its sibling;
     # the snapshot just written must never be its own prune victim.
     _prune_old(keep=get_keep(), protect=(protect_ids or set()) | {snap_id})
+    if skipped:
+        logger.warning("Curator snapshot %s %s", snap_id, junction_warning(skipped))
     logger.info("Curator snapshot created: %s (%s)", snap_id, reason)
     return dest
 
@@ -258,6 +287,10 @@ def _read_manifest(snap_dir: Path) -> dict[str, Any]:
         return json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def junction_warning(skipped: list[str]) -> str:
+    return "cannot restore skipped dangling junctions: " + ", ".join(map(repr, skipped))
 
 
 def _is_restorable(child: Path) -> bool:
@@ -450,7 +483,9 @@ def rollback(backup_id: Optional[str] = None) -> tuple[bool, str, Optional[Path]
 
     # Safety snapshot FIRST; bail if it fails, else a failed extract could leave the user with no skills. Protect the target from its prune.
     try:
-        safety_snapshot = snapshot_skills(reason=f"pre-rollback to {target.name}", protect_ids={target.name})
+        omissions = _read_manifest(target).get("skipped_junctions", [])
+        safety_snapshot = snapshot_skills(reason=f"pre-rollback to {target.name}", protect_ids={target.name},
+                                          rollback_omissions={PureWindowsPath(name) for name in omissions})
     except Exception as e:
         return (False, f"pre-rollback safety snapshot failed: {e}", None)
     if safety_snapshot is None:

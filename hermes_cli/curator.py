@@ -415,6 +415,8 @@ def _cmd_backup(args) -> int:
         print("curator: snapshot failed — check logs (backup disabled or IO error)")
         return 1
     print(f"curator: snapshot created at ~/.hermes/skills/.curator_backups/{snap.name}")
+    if skipped := curator_backup._read_manifest(snap).get("skipped_junctions"):
+        print(f"curator: {curator_backup.junction_warning(skipped)}")
     return 0
 
 
@@ -586,6 +588,8 @@ def _cmd_rollback(args) -> int:
         print(f"  reason:      {manifest.get('reason', '?')}")
         print(f"  created_at:  {manifest.get('created_at', '?')}")
         print(f"  skill files: {manifest.get('skill_files', '?')}")
+        if skipped := manifest.get("skipped_junctions"):
+            print(f"  warning: {curator_backup.junction_warning(skipped)}")
         cron = manifest.get("cron_jobs") or {}
         if isinstance(cron, dict):
             if cron.get("backed_up"):

@@ -956,6 +956,8 @@ def run_curator_review(
                 snap = curator_backup.snapshot_skills(reason="pre-curator-run")
                 if snap is not None:
                     _notify(on_summary, f"curator: snapshot created ({snap.name})")
+                    if skipped := curator_backup._read_manifest(snap).get("skipped_junctions"):
+                        _notify(on_summary, f"curator: {curator_backup.junction_warning(skipped)}")
             except Exception as e:
                 logger.debug("Curator pre-run snapshot failed: %s", e, exc_info=True)
         else:

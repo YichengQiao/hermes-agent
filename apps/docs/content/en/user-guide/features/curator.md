@@ -141,6 +141,8 @@ The rollback itself is reversible: before replacing the skills tree, Hermes take
 
 You can also take manual snapshots at any time with `hermes curator backup --reason "before-refactor"`. The `--reason` string lands in the snapshot's `manifest.json` and is shown in `--list`.
 
+On Windows, a directory junction whose target is missing is skipped. The backup reports its path and lists it in `manifest.json` under `skipped_junctions`. Other skills are still backed up. Before rolling back, move any dangling junctions outside the skills tree. If a junction skipped by the selected snapshot has since been reconnected, move it aside too. You can put it back after restoring the other skills.
+
 The default prune-only pass takes no snapshot: it only moves whole directories into `.archive/`, which is its own undo (`hermes curator restore`), and every mutation is in the ledger below. Snapshots are pruned to `curator.backup.keep` (default 2) on every pass to keep disk usage bounded:
 
 ```yaml

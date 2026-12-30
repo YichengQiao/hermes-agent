@@ -269,7 +269,7 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
     from fastapi import HTTPException
     from gateway.session_contract import SessionRef
     from gateway.session_mutations import mutate_session
-    from hermes_cli.gateway_client import GatewayClientError
+    from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
     from persistence.core.errors import (
         MUTATION_GUARD_REFUSALS, AuthorityRefusal, PermanentStoreError, StoreUnavailable, TransientStoreError,
     )
@@ -277,11 +277,15 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
 
     authority, actor = _session_mutation_context(request, profile)
 
-    def _refuse(status, code):
+    def _refuse(status, code, *, field=None, detail=None):
         """Name the refused write in the server log: a 403/409/503 the client surfaces is otherwise
         one anonymous toast with no trace of which session/profile the owner rejected."""
         _log.warning('session mutation refused for %s (profile %s): %s [%s]',
                      session_id, profile or 'default', code, status)
+        # Desktop and Webapp display detail.message and use the reason to settle the fenced write.
+        if (operation == 'delete' and code == 'session_busy' and field == 'queue_held'
+                and isinstance(detail, str) and detail):
+            return HTTPException(status_code=status, detail={'reason': code, 'field': field, 'message': detail})
         return HTTPException(status_code=status, detail=code)
 
     if operation == 'import' and authority is not None:
@@ -312,11 +316,14 @@ async def _mutate_session_request(request, profile, session_id, *, request_id,
         return {'ok': True, **result}
     except AuthorityRefusal as exc:
         # The offline store and a composed authority's session DB refuse with the same class.
-        raise _refuse(_MUTATION_REFUSAL_STATUS.get(exc.reason, 409), exc.reason) from exc
+        raise _refuse(_MUTATION_REFUSAL_STATUS.get(exc.reason, 409), exc.reason,
+                      field=exc.field, detail=exc.detail) from exc
     except GatewayClientError as exc:
         # The owner's own refusal frames (the direct transport's are translated above) carry the
         # same reason vocabulary, so the log names the same code the client will receive.
-        raise _refuse(_MUTATION_REFUSAL_STATUS.get(str(exc), 409), str(exc)) from exc
+        data = exc.data if isinstance(exc, GatewayRPCError) else {}
+        raise _refuse(_MUTATION_REFUSAL_STATUS.get(str(exc), 409), str(exc),
+                      field=data.get('field'), detail=data.get('detail')) from exc
     except MUTATION_GUARD_REFUSALS as exc:
         raise _refuse(409, 'session_busy') from exc
     except ValueError as exc:

@@ -59,6 +59,35 @@ async def test_stop_holds_the_queued_message_until_the_person_resumes(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_delete_explains_a_paused_queue_until_cancel(tmp_path, monkeypatch):
+    db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    conn = _connection(authority)
+    with db:
+        queued = await _submit(authority, 'pending')
+        delete = dict(operation='delete', payload={}, expected_revision=0, expected_generation=0)
+        # An old hold must not make an unrelated queued message look paused.
+        db.admissions.hold_queue(epoch=authority.epoch, session_id='s', request_ids=['old'])
+        busy = await _call(conn, 'session.mutate', request_id='before', **delete)
+        assert busy['error']['message'] == 'session_busy', busy
+        assert 'field' not in busy['error']['data']
+
+        stopped = await _call(conn, 'session.interrupt', execution_generation=0, hold_queue=True)
+        assert 'error' not in stopped, stopped
+        refused = await _call(conn, 'session.mutate', request_id='held', **delete)
+        data = refused['error']['data']
+        assert (data['reason'], data.get('field')) == ('session_busy', 'queue_held'), refused
+        assert 'remove' in data['detail'] and 'resume' in data['detail']
+        assert _ledger(authority.persistence) == [('pending', 'queued', None)]
+
+        cancelled = await _call(conn, 'prompt.cancel', admission_id=queued.admission_id)
+        assert 'error' not in cancelled, cancelled
+        deleted = await _call(conn, 'session.mutate', request_id='after', **delete)
+        assert deleted['result']['deleted_ids'] == ['s'], deleted
+
+
+@pytest.mark.asyncio
 async def test_a_new_message_resumes_a_held_queue_in_order(tmp_path, monkeypatch):
     db, authority, turn, _frames, conn = await _stop_with_queued_follow_up(tmp_path, monkeypatch, hold_queue=True)
     with db:

@@ -74,7 +74,7 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
         if conn.execute('SELECT 1 FROM sessions WHERE COALESCE(pinned, 0) = 1 AND id IN (SELECT value FROM json_each(?))',
                         (json.dumps(targets),)).fetchone() is not None:
             raise AuthorityRefusal('session_pinned', field='session_id', detail='the delete would remove a pinned chat')
-    require_idle(holder, conn, targets)
+    require_idle(holder, conn, targets, deleting=session_id)
     retire_sessions(conn, targets, media_root=media_root)
     # A deleted chat's legacy binding goes with it once no receipt is left for it to bind (a pruned reset ancestor's
     # receipt, kept for the segments still living, keeps its binding too).

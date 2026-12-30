@@ -7,6 +7,7 @@ import time
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema_ddl import _non_continuation_child_sql
+from ._queue_hold import held_requests
 
 
 _ENDED_ROW_SQL = "SELECT ended_at, end_reason FROM sessions WHERE id = ?"
@@ -50,16 +51,27 @@ def require_target_advanceable(holder, conn, session_ids):
         _require_transcript_unleased(holder, conn, sid)
 
 
-def require_idle(holder, conn, session_ids):
+def require_idle(holder, conn, session_ids, *, deleting=None):
+    paused = False
     for sid in session_ids:
-        admissions = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')", (sid,)).fetchall()
+        admissions = conn.execute("SELECT status, request_id FROM session_admissions WHERE target_session_id=? AND status IN ('queued','started','unknown')", (sid,)).fetchall()
         workers = conn.execute("SELECT status FROM worker_executions WHERE session_id=? AND status IN ('registered','running','unknown')", (sid,)).fetchall()
         states = {row[0] for row in [*admissions, *workers]}
         if 'unknown' in states:
             raise AuthorityRefusal('unknown_execution')
         if states:
-            raise AuthorityRefusal('session_busy')
+            if sid != deleting or states != {'queued'}:
+                raise AuthorityRefusal('session_busy')
+            # Stop can outlive a cancelled row. Only point at this chat's queue when
+            # every remaining request is held and no other delete target is busy.
+            held = held_requests(conn, sid)
+            if any(row[1] not in held for row in admissions):
+                raise AuthorityRefusal('session_busy')
+            paused = True
         _require_transcript_unleased(holder, conn, sid)
+    if paused:
+        raise AuthorityRefusal('session_busy', field='queue_held',
+            detail='Stop paused the queue. Open the chat and remove the queued messages or resume to send them, then try deleting again.')
 
 
 def require_branchable(holder, conn, session_ids):

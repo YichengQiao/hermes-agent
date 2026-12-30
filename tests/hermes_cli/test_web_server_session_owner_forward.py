@@ -208,6 +208,30 @@ async def test_owner_refusal_maps_to_the_matching_http_status(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('forwarded', [False, True])
+async def test_delete_preserves_the_owners_held_queue_explanation(tmp_path, monkeypatch, forwarded):
+    from hermes_cli import web_server_sessions
+    from hermes_cli.gateway_client import GatewayRPCError
+    from persistence.core.errors import AuthorityRefusal
+
+    request = _standalone_request(monkeypatch, tmp_path)
+    message = 'Remove the paused messages from the queue or resume to send them.'
+
+    async def refuse(profile, actor, params):
+        if forwarded:
+            raise GatewayRPCError('session_busy', data={'field': 'queue_held', 'detail': message})
+        raise AuthorityRefusal('session_busy', field='queue_held', detail=message)
+
+    monkeypatch.setattr(web_server_sessions, '_mutate_via_gateway_owner', refuse)
+    with pytest.raises(HTTPException) as exc:
+        await web_server_sessions._mutate_session_request(
+            request, None, 's', request_id='delete', expected_revision=0,
+            expected_generation=0, operation='delete', payload={})
+    assert exc.value.status_code == 409
+    assert exc.value.detail == {'reason': 'session_busy', 'field': 'queue_held', 'message': message}
+
+
+@pytest.mark.asyncio
 async def test_a_refused_session_mutation_is_logged_with_id_profile_and_code(tmp_path, monkeypatch, caplog):
     """A rejected pin/unpin must leave a server-side trace: the client only renders a toast."""
     from hermes_cli.gateway_client import GatewayRPCError

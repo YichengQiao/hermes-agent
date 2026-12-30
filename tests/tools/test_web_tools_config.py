@@ -544,8 +544,11 @@ class TestWebSearchSchema:
 
 
 
-    @pytest.mark.parametrize(("limit", "sent"), [(3, 10), (21, 50), (50, 50), (100, 50)])
-    def test_keyed_keenable_search_limit(self, monkeypatch, web_registry_populated, limit, sent):
+    @pytest.mark.parametrize(
+        ("limits", "sent", "available"),
+        [((3,), 10, 10), ((21, 50), 50, 50), ((51, 100), 50, 50), ((100,), 50, 4)],
+    )
+    def test_keyed_keenable_search_limit(self, monkeypatch, web_registry_populated, limits, sent, available):
         from tools import web_tools
 
         monkeypatch.setenv("KEENABLE_API_KEY", "test-key")
@@ -555,16 +558,21 @@ class TestWebSearchSchema:
         def search(url, **kwargs):
             count = kwargs["json"]["max_results"]
             response = MagicMock(status_code=200)
-            response.json.return_value = {"results": [{"url": f"https://example.org/{i}"} for i in range(count)]}
+            response.json.return_value = {
+                "results": [{"url": f"https://example.org/{i}"} for i in range(min(count, available))]
+            }
             return response
 
+        # Smaller requests must not truncate the cached bucket for later callers.
         with patch("requests.post", side_effect=search) as post:
-            result = json.loads(web_tools.web_search_tool("search depth", limit=limit))
+            for limit in limits:
+                data = json.loads(web_tools.web_search_tool("search depth", limit=limit))["data"]
+                assert len(data["web"]) == min(limit, sent, available)
+                assert data.get("effective_limit") == (sent if limit > sent else None)
 
+        post.assert_called_once()
         assert post.call_args.args[0] == "https://api.keenable.ai/v1/search"
         assert post.call_args.kwargs["json"]["max_results"] == sent
-        assert len(result["data"]["web"]) == min(limit, sent)
-        assert result["data"].get("effective_limit") == (sent if limit > sent else None)
 
     def test_web_search_clamps_limit_before_backend_call(self):
         import tools.web_tools

@@ -1,11 +1,13 @@
 """The create-retry rules the store applies when a local session's creation is retried: the request as the client sent it, the frozen-request comparison and the client-environment match under the rules frozen with the session.
 
-Standard library only.
+Standard library and the persistence contract's refusal type only.
 """
 
 from __future__ import annotations
 
 import json
+
+from persistence.core.errors import AuthorityRefusal
 
 
 # "PASS" is intentionally absent: it false-positives on BYPASS_CACHE /
@@ -82,11 +84,27 @@ def client_request(request_json, derived=None):
     return request
 
 
-def _changed_request_fields(saved_json: str, retry_json: str) -> list[str]:
+def _request_object(encoded: str) -> dict | None:
+    """A request that can be compared using its owner-derived field names."""
+    try:
+        request = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(request, dict):
+        return None
+    derived = request.get('route_derived')
+    if derived is not None and (not isinstance(derived, list) or not all(isinstance(k, str) for k in derived)):
+        return None
+    return request
+
+
+def _changed_request_fields(saved_json: str, retry_json: str) -> list[str] | None:
     """The keys whose values differ between the frozen request and the retry, as
-    ``same_create_request`` compares them; empty when it matches. Names only: a value may be
-    a credential, and the refusal that carries them is logged and framed to the client."""
-    saved_raw, retry_raw = json.loads(saved_json), json.loads(retry_json)
+    ``same_create_request`` compares them. An empty list means an exact match and ``None`` means
+    the requests could not be compared. Only names may reach the log or client."""
+    saved_raw, retry_raw = _request_object(saved_json), _request_object(retry_json)
+    if saved_raw is None or retry_raw is None:
+        return None
     derived = saved_raw.get('route_derived')
     saved = client_request(saved_json, derived)
     retry = client_request(retry_json, derived)
@@ -139,7 +157,7 @@ def same_create_request(saved_json, retry_json):
     """Whether a create retry carries the frozen request it resumes: one check for a retry that finds the
     session committed and one staged before it was. The saved receipt's provenance names the owner's
     fields; one from before a same-name alias got ``model_requested`` compares exactly, as it did."""
-    return not _changed_request_fields(saved_json, retry_json)
+    return _changed_request_fields(saved_json, retry_json) == []
 
 
 def refused_retry_detail(saved_policy, retry_json, retry_params):
@@ -147,6 +165,10 @@ def refused_retry_detail(saved_policy, retry_json, retry_params):
     changed keys, plus ``client_env`` when the retried map is not the one the session froze. Names
     only — never a value, which may be a credential."""
     fields = _changed_request_fields(saved_policy['request_json'], retry_json)
+    if fields is None:
+        # A damaged receipt is a store failure, even if the retry also changed a field.
+        raise AuthorityRefusal('storage_unavailable', field='request_json',
+                               detail='cannot compare malformed create requests')
     if not retry_matches(saved_policy, retry_params):
         fields.append('client_env')
     return f"a resumed request_id must carry the same frozen request; changed: {', '.join(fields)}"

@@ -169,6 +169,35 @@ async def test_a_different_alias_or_model_under_one_request_id_is_refused(owner,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('broken', ['{bad', '[]', '{"model_requested":"m","route_derived":1}'])
+async def test_a_damaged_frozen_request_refuses_sequential_and_overlapping_retries(owner, broken):
+    from gateway.session_local import commit_local_session
+    from persistence.core.errors import AuthorityRefusal
+
+    home, authority, connection = owner
+    params = _params(home, model='alias-key')
+    winner = _stage(authority, connection, params)
+    pending = _stage(authority, connection, params)
+    ref = _commit(authority, winner)
+
+    def damage(conn):
+        key = policy_key(ref.session_id)
+        receipt = json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0])
+        receipt['policy']['request_json'] = broken
+        conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(receipt), key))
+
+    raw_holder(authority.persistence)._execute_write(damage)
+    saved = _policy(authority, ref)
+    assert saved['request_json'] == broken
+    assert _refusal(_create, authority, connection, params) == 'storage_unavailable'
+    # Check the losing write itself, before restoring the session can mask an accepted retry.
+    with pytest.raises(AuthorityRefusal) as refused:
+        commit_local_session(authority.persistence, epoch=authority.epoch, receipt=pending)
+    assert refused.value.reason == 'storage_unavailable'
+    assert _policy(authority, ref) == saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('alias, old_shape', [
     ('alias-key', lambda request: request.pop('route_derived', None)),  # stamped model_requested only
     ('same-name', lambda request: [request.pop(key, None) for key in ('model_requested', 'route_derived')]),

@@ -1,5 +1,6 @@
 """Shared publication and physical alias custody without executing a turn."""
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,33 @@ from gateway import session_ingress_media as media
 from persistence.core.errors import AuthorityRefusal
 from tests.gateway.fixtures.storage_handles import close_storage_handles
 from tests.gateway.test_native_media_budget import _authority, _staged, _submit
+
+
+def test_restore_checks_retained_bytes_when_alias_metadata_is_stale(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    source = tmp_path / 'image.png'
+    source.write_bytes(b'x' * 36_267)
+    reference, = media.capture_native_media([source])
+    retained = Path(reference['path'])
+    identity = retained.stat()
+    fstat = os.fstat
+
+    def stale_size(fd):
+        info = fstat(fd)
+        if not os.path.samestat(info, identity):
+            return info
+        fields = list(info)
+        fields[stat.ST_SIZE] += 378  # encrypted size briefly reported after link()
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, 'fstat', stale_size)
+    assert media.restore_native_media([reference]) == [str(retained)]
+    for delta in (-1, 1):
+        with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+            media.restore_native_media([dict(reference, size=reference['size'] + delta)])
+    retained.write_bytes(b'y' * reference['size'])
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        media.restore_native_media([reference])
 
 
 @pytest.mark.parametrize('reuse', ['captured', 'admitted'])

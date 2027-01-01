@@ -137,17 +137,17 @@ async def test_native_media_capture_runs_off_loop_and_commits_owned_bytes(tmp_pa
 async def test_native_admission_does_not_rehash_captured_media_on_the_loop(tmp_path, monkeypatch):
     """After the off-loop capture, admission derives the route's source without re-verifying the
     captured bytes on the owner loop (B1-07 remainder); execution still verifies them."""
-    import hashlib
+    import gateway.session_ingress_media as media
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
     monkeypatch.setenv('WHATSAPP_ALLOWED_USERS', '15551234567')
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
     loop_thread, on_loop = threading.current_thread(), []
-    real_digest = hashlib.file_digest
+    real_verify = media._verify_media
 
-    def digest(*a, **k):
+    def verify(*a, **k):
         on_loop.append(threading.current_thread() is loop_thread)
-        return real_digest(*a, **k)
-    monkeypatch.setattr(hashlib, 'file_digest', digest)
+        return real_verify(*a, **k)
+    monkeypatch.setattr(media, '_verify_media', verify)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
     adapter = WhatsAppAdapter(PlatformConfig(enabled=True, extra={'session_path': str(tmp_path / 'wa')}))
     runner.adapters = {Platform.WHATSAPP: adapter}
@@ -161,5 +161,8 @@ async def test_native_admission_does_not_rehash_captured_media_on_the_loop(tmp_p
         receipt = await authority.admit_native(event)
         assert receipt.admission_id
         assert True not in on_loop, f'{on_loop.count(True)} captured-media re-hash(es) on the owner loop'
+        row = authority.persistence.admissions.get(admission_id=receipt.admission_id)
+        restore_native(row.payload, runner)
+        assert on_loop[-1] is True  # the same probe observes verification on restore
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)

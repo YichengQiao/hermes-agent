@@ -890,6 +890,25 @@ def release_unheld_media(store, references, *, retain_history=True):
             del _releases[id(touched)]
 
 
+def _verify_media(source, reference):
+    # After alias publication, a FUSE mount can briefly report the backing file's
+    # size. Count the bytes we hash, reading at most one past the committed size.
+    remaining = reference['size']
+    if type(remaining) is not int or remaining < 0:
+        raise ValueError('invalid media size')
+    digest = hashlib.sha256()
+    while remaining:
+        chunk = source.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise ValueError('changed media size')
+        remaining -= len(chunk)
+        digest.update(chunk)
+    if source.read(1):
+        raise ValueError('changed media size')
+    if digest.hexdigest() != reference['sha256']:
+        raise ValueError('changed media bytes')
+
+
 def restore_native_media(references):
     if not references:
         return []
@@ -904,10 +923,7 @@ def restore_native_media(references):
                     or path.parent.name != reference['sha256']):
                 raise ValueError('foreign media reference')
             with _open_regular(path) as source:
-                if os.fstat(source.fileno()).st_size != reference['size']:
-                    raise ValueError('changed media size')
-                if hashlib.file_digest(source, 'sha256').hexdigest() != reference['sha256']:
-                    raise ValueError('changed media bytes')
+                _verify_media(source, reference)
             paths.append(str(path))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise AuthorityRefusal('storage_unavailable') from exc

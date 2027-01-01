@@ -446,7 +446,6 @@ def test_the_deterministic_fallback_keeps_a_marker_the_previous_summary_held(hea
     assert fallback.count(_MARKER) == 1
 
 
-
 def test_repeated_lean_fallback_keeps_changes_to_the_opening_request_without_copying_the_whole_history():
     """A fallback has no model-written narrative to carry changes outside the last eight rows (#181216)."""
     brief = "Publish after review. Budget CAD 740."
@@ -459,11 +458,19 @@ def test_repeated_lean_fallback_keeps_changes_to_the_opening_request_without_cop
         summary = _compressor()._build_static_fallback_summary(turns)
         for step in range(3):
             c = _compressor()
-            rows = [{"role": "user", "content": summary}, {"role": "user", "content": f"Check heading {step}."}]
+            rows: list[Row] = [{"role": "user", "content": summary}]
+            if step == 1:
+                # A full new window must not spend the space needed for the selected corrections.
+                for i in range(7):
+                    rows.extend(_round(i, "compare", _LEAN_USER_MESSAGE_MAX_CHARS))
+            rows.append({"role": "user", "content": f"Check heading {step}."})
             scan = c._scan_window_handoffs(rows, 0, len(rows), rows)
             summary = c._build_static_fallback_summary(scan.turns_to_summarize)
             quotes = carried_sections(summary).quotes
             assert quotes[0].text == rows[-1]["content"] and not quotes[0].old
+            assert sum(len(q.text) for q in quotes) <= _LEAN_USER_MESSAGES_BUDGET_CHARS
+            if step == 1:
+                assert quotes[1].text.startswith("ask 6: compare") and not quotes[1].old
             old = [q.text for q in quotes if q.old]
             assert old[-2:] == [correction, brief]
             assert latest in old

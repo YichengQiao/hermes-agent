@@ -204,14 +204,17 @@ def _build_verbatim_user_section(
     Each is redacted whole: the cut and the "> " marks break up a key block, which no pattern matches after that.
     ``opening_only``: just a short quote of the ones older than the previous summary."""
     region = [q for q in map(_region_quotable, reversed(turns)) if q is not None]
-    before_summary = [q for q in region if q.old]
+    older = [q for q in region if q.old]
+    newer: list[_Quotable] = []
     opening: _Quotable | None = None
     if opening_only:
-        budget, cap, quotable = _ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2, before_summary
+        budget, cap = _ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2
     else:
         budget, cap = _LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS
-        quotable = [q for q in region if not q.old] + [_Quotable(c.text, True) for c in carried] + before_summary
-        opening = quotable.pop() if quotable else None
+        newer = [q for q in region if not q.old]
+        older = [_Quotable(c.text, True) for c in carried] + older
+        if older or newer:
+            opening = (older or newer).pop()
     reserved = min(_LEAN_OPENING_MESSAGE_MAX_CHARS, len(opening.content)) if opening else 0
     collected: list[str] = []
     quoted: set[str] = set()
@@ -229,10 +232,14 @@ def _build_verbatim_user_section(
         used += len(text)
         return True
 
-    for item in quotable:
-        room = budget - reserved - used
-        if room <= 0 or not quote(item, cap, room):
-            break
+    # Only fallbacks carry more than the opening brief. Keep their selected changes within
+    # the same total budget even when the new messages alone could fill it.
+    carry_room = sum(len(c.text) for c in carried[:-1])
+    for group, hold in ((newer, carry_room), (older, 0)):
+        for item in group:
+            room = budget - reserved - hold - used
+            if room <= 0 or not quote(item, cap, room):
+                break
     if opening is not None:
         quote(opening, _LEAN_OPENING_MESSAGE_MAX_CHARS, budget - used)
     return format_user_quotes(_LEAN_USER_MESSAGES_HEADING, collected, opening_only)

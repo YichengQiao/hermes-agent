@@ -117,7 +117,7 @@ def test_ledger_migration_and_completion_identity(tmp_path, monkeypatch):
     job = {'id': 'job'}
     assert not completed_occurrence(job, slot)
     with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT id, scheduled_instant FROM executions').fetchall() == [('legacy', None)]
+        assert conn.execute('SELECT id, scheduled_instant, model FROM executions').fetchall() == [('legacy', None, None)]
     for status in ('failed', 'unknown', 'running', 'claimed'):
         row = executions.create_execution('job', source='control', scheduled_instant=slot)
         with sqlite3.connect(db) as conn:
@@ -132,7 +132,7 @@ def test_ledger_migration_and_completion_identity(tmp_path, monkeypatch):
 
     # Provider capture is before next_run_at advances; adoption cannot lose identity.
     with jobs.use_cron_store(tmp_path / 'cron'):
-        stored = jobs.create_job(prompt='test', schedule='every 4h')
+        stored = jobs.create_job(prompt='test', schedule='every 4h', model='pinned-model')
         rows = jobs.load_jobs()
         rows[0]['next_run_at'] = slot
         jobs.save_jobs(rows)
@@ -145,6 +145,7 @@ def test_ledger_migration_and_completion_identity(tmp_path, monkeypatch):
         adopted = executions.adopt_claimed_execution(claim['execution_id'])
         assert adopted is not None
         assert adopted['scheduled_instant'] == slot
+        assert adopted['model'] == 'pinned-model'
 
         # A runnable legacy wall-clock value cannot establish an exact UTC identity.
         from datetime import timedelta

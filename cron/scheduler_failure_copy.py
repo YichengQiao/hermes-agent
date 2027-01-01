@@ -173,10 +173,11 @@ def agent_failure_reason(evidence: str) -> str:
     return reason or "Cron agent reported failure"
 
 
-def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> str:
+def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str, model: Optional[str] = None) -> str:
     """Unclassified failure: the cleaned error text plus where to look and what to do."""
+    route = f" (model: {model})" if model else ""
     return (
-        f"⚠️ Cron '{job_name}' failed: {cleaned_error}. "
+        f"⚠️ Cron '{job_name}'{route} failed: {cleaned_error}. "
         f"See the full run with `hermes cron runs {job_id}` (output saved under "
         f"{cron_output_dir_display(job_id)}); run it again with `hermes cron run {job_id}`, "
         f"edit it with `hermes cron edit {job_id}`, or pause it with `hermes cron pause {job_id}`."

@@ -309,7 +309,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".")
     if len(cleaned) > 180:
         cleaned = cleaned[:177].rstrip() + "..."
-    message = generic_failure_notice(job_name, job_id, cleaned)
+    message = generic_failure_notice(job_name, job_id, cleaned, model=job.get("_execution_model"))
 
     # Import-class failures (#95294 part 3): a long-lived gateway whose checkout was updated
     # underneath it (interrupted `hermes update`, manual git pull) serves MIXED modules and every
@@ -1609,12 +1609,20 @@ def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConf
             "default with `hermes model <name>`."
         )
 
-    with contextlib.suppress(Exception):
-        from hermes_constants import apply_ipv4_preference
-        _net_cfg = _cfg.get("network", {})
-        if isinstance(_net_cfg, dict) and _net_cfg.get("force_ipv4"):
-            apply_ipv4_preference(force=True)
     return _CronJobConfig(_cfg, model, _model_cfg, _cron_default_provider)
+
+
+def _claim_model(job: dict) -> Optional[str]:
+    """Snapshot the configured route before dispatch. A missing config must not prevent a claim."""
+    if job.get("no_agent"):
+        return None
+    pin = job.get("model")
+    if isinstance(pin, str) and pin.strip():
+        return pin.strip()
+    try:
+        return _load_cron_job_config(job, job["id"], job.get("name") or job["id"]).model
+    except (RuntimeError, ConfigBackendUnavailable):
+        return None
 
 
 def _load_prefill_messages(cfg: dict, job_id: str) -> Optional[list]:
@@ -2287,6 +2295,11 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
+    with contextlib.suppress(Exception):
+        from hermes_constants import apply_ipv4_preference
+        _net_cfg = _cfg.get("network", {})
+        if isinstance(_net_cfg, dict) and _net_cfg.get("force_ipv4"):
+            apply_ipv4_preference(force=True)
     setup = _CronAgentSetup(model=jc.model)
     setup.prefill_messages = _load_prefill_messages(_cfg, job_id)
 
@@ -2517,6 +2530,12 @@ def run_job(
         return False, output, "", error_msg
 
     finally:
+        # The turn records the active route before agent teardown can restore the primary.
+        # served_model may be a proxy URL. Only carry the run's model id across the owner boundary.
+        for candidate in (result.get("model"), getattr(agent, "model", None), model):
+            if isinstance(candidate, str) and candidate.strip():
+                job["_execution_model"] = candidate.strip()
+                break
         from cron.scheduler_session_cleanup import finish_cron_run
         finish_cron_run(job, job_name, _cron_session_id, owner_execution, scope, _session_db,
                         agent, _worker_state.get("future"), defer_agent_teardown)
@@ -2648,7 +2667,7 @@ def run_one_job(
     # attempt to adopt before any launch can occur.
     if not job.get("execution_id"):
         execution = create_execution(
-            job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))
+            job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"), model=_claim_model(job))
         job["execution_id"] = execution["id"]
 
     execution_id = str(job["execution_id"])
@@ -2800,6 +2819,7 @@ def _compose_run_delivery(
             from cron.scheduler_failure_copy import agent_failure_reason, generic_failure_notice
             deliver_content = generic_failure_notice(
                 job.get("name") or job["id"], job["id"], agent_failure_reason(err),
+                model=job.get("_execution_model"),
             ) + _failure_streak_nudge(job)
         else:
             from cron.quota_hold import hold_notice
@@ -3087,6 +3107,7 @@ def _start_owned_run(job: dict, execution_id: str) -> Optional[contextvars.Token
         record = get_execution(execution_id)
     elif (record := mark_execution_running(execution_id)) is None:
         return None
+    job["_execution_model"] = (record or {}).get("model")
     return enter_cron_execution(job, execution_id, record or {})
 
 
@@ -3112,7 +3133,7 @@ def _run_one_job_body(
     execution_id = job.get("execution_id")
     if not execution_id:
         execution_id = create_execution(
-            job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))["id"]
+            job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"), model=_claim_model(job))["id"]
     job = dict(job, execution_id=execution_id)
     # The execution id is resolved BEFORE the fence so ``hermes cron cancel`` can join the same
     # cancel seam: the marker it writes is polled by whichever process owns this attempt.
@@ -3307,8 +3328,10 @@ def _run_one_job_body(
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
         try:
+            model = job.get("_execution_model")
             finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome)
+                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
+                **({"model": model} if model else {}))
         except Exception as record_err:
             logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
         if not contained:
@@ -4139,7 +4162,7 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
     execution = None
     try:
         execution = create_execution(
-            job_id, source="builtin", scheduled_instant=job.get("_scheduled_instant"))
+            job_id, source="builtin", scheduled_instant=job.get("_scheduled_instant"), model=_claim_model(job))
         dispatched_job = dict(job, execution_id=execution["id"])
         note_cron_execution(dispatched_job)
         _ctx = contextvars.copy_context()

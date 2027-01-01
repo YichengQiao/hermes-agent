@@ -304,6 +304,8 @@ def reconcile_pending(*, allow_connect=True):
             success, output, answer, error = state['result']
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
+            if row is not None:
+                job.setdefault('_execution_model', row.get('model'))
             job['_run_session_id'] = state.get('session_id')
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
             # blank answer are failures, whichever process books them.

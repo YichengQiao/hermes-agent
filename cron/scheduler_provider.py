@@ -234,7 +234,9 @@ class CronScheduler(ABC):
         try:
             claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
             if isinstance(claimed_job, dict):
-                set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"))
+                from cron.scheduler import _claim_model
+                set_execution_occurrence(execution["id"], claimed_job.get("_scheduled_instant"),
+                                         model=_claim_model(claimed_job))
         except BaseException as exc:
             finish_execution(
                 execution["id"], success=False,

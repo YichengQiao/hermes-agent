@@ -121,6 +121,8 @@ def test_direct_retry_reuses_generated_fire_identity(monkeypatch, initial):
 def test_recovered_receipt_books_the_same_failure_verdicts_as_the_firer(tmp_path, monkeypatch, answer):
     """A blank answer and an agent-declared [CRON_FAILURE] fail the run on the ordinary tail;
     receipt recovery must not book the same result green (ok / delivery_queued -> ok)."""
+    from cron import delivery_queue
+
     with jobs.use_cron_store(tmp_path / 'cron'):
         monkeypatch.setattr('cron.delivery_queue.DELIVERY_DB', tmp_path / 'deliveries.db')
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='telegram:1')
@@ -133,8 +135,12 @@ def test_recovered_receipt_books_the_same_failure_verdicts_as_the_firer(tmp_path
         journal.parent.mkdir(parents=True, exist_ok=True)
         journal.write_text(json.dumps({'params': params, 'receipt': None}))
         peer(monkeypatch, lambda method, params: {'status': 'terminal', 'job': job,
+                                                 'job_flags': {'_execution_model': 'fallback-model'},
                                                  'result': [True, 'document', answer, None]})
         scheduler_authority.reconcile_pending()
         saved = jobs.get_job(job['id'])
         assert (saved['last_status'], saved['failure_streak']) == ('error', 1)
-        assert executions.get_execution(execution['id'])['status'] == 'failed'
+        row = executions.get_execution(execution['id'])
+        assert (row['status'], row['model']) == ('failed', 'fallback-model')
+        if answer.strip():
+            assert '(model: fallback-model)' in delivery_queue.get_status(execution['id'])['content']

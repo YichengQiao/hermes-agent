@@ -102,7 +102,8 @@ def test_declared_failure_keeps_diagnostics_in_the_run_file(monkeypatch, evidenc
     from cron import delivery_queue, incidents, jobs
     from cron.scheduler_failure_copy import generic_failure_notice
 
-    job = jobs.create_job(prompt="export", name="nightly export", schedule="every 1h", deliver="telegram:123")
+    job = jobs.create_job(prompt="export", name="nightly export", schedule="every 1h",
+                          deliver="telegram:123", model="export-model")
     answer = f"[CRON_FAILURE]\n{evidence}"
     document = f"## Response\n\n{answer}\n"
     monkeypatch.setattr(s, "run_job", lambda *a, **kw: (True, document, answer, None))
@@ -113,7 +114,46 @@ def test_declared_failure_keeps_diagnostics_in_the_run_file(monkeypatch, evidenc
     incident, = incidents.list_incidents()
     assert incident["failure_type"] == "agent"
     assert Path(incident["output_file"]).read_text(encoding="utf-8") == document
-    assert queued["content"] == generic_failure_notice(job["name"], job["id"], reason)
+    assert queued["content"] == generic_failure_notice(job["name"], job["id"], reason, model="export-model")
+
+
+@pytest.mark.parametrize(("pinned", "failed"), [(False, True), (True, False)])
+def test_run_records_the_model_from_the_owner_before_delivery(tmp_path, monkeypatch, cron_owner, pinned, failed):
+    from unittest.mock import MagicMock
+
+    from cron import delivery_queue, executions, jobs
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    config.write_text("model:\n  default: main-model\ncron:\n  model: fleet-model\n")
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: {
+        "api_key": "test", "base_url": "https://example.invalid/v1", "provider": "openrouter",
+        "api_mode": "chat_completions"})
+    agent = MagicMock()
+    monkeypatch.setattr("run_agent.AIAgent", agent)
+    job = jobs.create_job(prompt="export", schedule="every 1h", deliver="inbox",
+                          model="pinned-model" if pinned else None)
+    expected = "pinned-model" if pinned else "fleet-model"
+    actual = "pinned-model" if pinned else "fallback-model"
+    observed = []
+
+    def turn(*args, **kwargs):
+        observed.append(executions.get_execution(job["execution_id"]).get("model"))
+        config.write_text("model:\n  default: next-run\n")
+        return {"model": actual, "served_model": "https://example.invalid/deployment", "failed": failed,
+                "error": "Export stopped" if failed else None, "final_response": "" if failed else "Export ready"}
+
+    agent.return_value.run_conversation.side_effect = turn
+    assert s.run_one_job(job)
+    assert observed == [expected]
+    assert agent.call_args.kwargs["model"] == expected
+    row = executions.get_execution(job["execution_id"])
+    assert row["model"] == actual
+    delivered = delivery_queue.get_status(row["id"])["content"]
+    if failed:
+        assert "(model: fallback-model) failed: Export stopped" in delivered
+    else:
+        assert delivered == "Export ready"
 
 
 def test_run_one_job_marker_mentioned_in_report_stays_successful(monkeypatch):

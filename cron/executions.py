@@ -109,6 +109,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
+    add_column_if_missing(conn, "executions", "model", "model TEXT")
     # The text a failed delivery still owes, by its id in the gateway's delivery ledger.
     add_column_if_missing(conn, "executions", "owed_obligation", "owed_obligation TEXT")
     conn.execute(
@@ -280,7 +281,7 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
 
 
 def create_execution(
-    job_id: str, *, source: str, scheduled_instant: Optional[str] = None,
+    job_id: str, *, source: str, scheduled_instant: Optional[str] = None, model: Optional[str] = None,
 ) -> dict[str, Any]:
     """Persist a claimed attempt before executor/provider dispatch."""
     from cron.occurrences import scheduled_instant as canonical_instant
@@ -292,10 +293,10 @@ def create_execution(
         conn.execute(
             """INSERT INTO executions
                (id, job_id, source, process_id, pid, process_started_at,
-                status, claimed_at, scheduled_instant)
-               VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)""",
+                status, claimed_at, scheduled_instant, model)
+               VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)""",
             (execution_id, str(job_id), str(source), _PROCESS_ID, pid,
-             _process_start_time(pid), now, canonical_instant(scheduled_instant)),
+             _process_start_time(pid), now, canonical_instant(scheduled_instant), model),
         )
         record = _fetch(conn, execution_id)
     assert record is not None
@@ -303,15 +304,15 @@ def create_execution(
     return record
 
 
-def set_execution_occurrence(execution_id: str, instant: Optional[str]) -> None:
+def set_execution_occurrence(execution_id: str, instant: Optional[str], *, model: Optional[str] = None) -> None:
     """Bind the store-claimed snapshot before a provider hands it to a worker."""
     from cron.occurrences import scheduled_instant
 
     with _transaction() as conn:
         cur = conn.execute(
-            "UPDATE executions SET scheduled_instant=? WHERE id=? AND status='claimed' "
+            "UPDATE executions SET scheduled_instant=?, model=? WHERE id=? AND status='claimed' "
             "AND handoff_pending=0 AND process_id=? AND pid=?",
-            (scheduled_instant(instant), execution_id, _PROCESS_ID, os.getpid()),
+            (scheduled_instant(instant), model, execution_id, _PROCESS_ID, os.getpid()),
         )
         if cur.rowcount != 1:
             raise RuntimeError("Cron occurrence could not be bound before dispatch")
@@ -381,7 +382,7 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
 
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
-    delivery_outcome: Optional[str] = None, cancelled: bool = False,
+    delivery_outcome: Optional[str] = None, cancelled: bool = False, model: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Write a terminal result once; terminal attempts cannot be rewritten.
 
@@ -400,10 +401,10 @@ def finish_execution(
         cur = conn.execute(
             """UPDATE executions
                SET status=?, finished_at=?, error=?, handoff_pending=0,
-                   handoff_started_at=NULL, delivery_outcome=?
+                   handoff_started_at=NULL, delivery_outcome=?, model=COALESCE(?, model)
                WHERE id=? AND status IN ('claimed','running')
                  AND process_id=? AND pid=?""",
-            (status, now, detail, delivery_outcome, execution_id, *owner),
+            (status, now, detail, delivery_outcome, model, execution_id, *owner),
         )
         if cur.rowcount != 1:
             return None
@@ -442,7 +443,7 @@ def record_missed_occurrences(
     return record
 
 
-def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None):
+def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None, model=None):
     """Settle a verified canonical receipt after owner loss, including its unknown audit row.
 
     Terminal verdicts stay immutable. A live firer still owns its bookkeeping
@@ -458,8 +459,8 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
             return None
         conn.execute(
             """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
-               handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
-            ('completed' if success else 'failed', now, detail, delivery_outcome, execution_id))
+               handoff_started_at=NULL, delivery_outcome=?, model=COALESCE(?, model) WHERE id=?""",
+            ('completed' if success else 'failed', now, detail, delivery_outcome, model, execution_id))
         _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)

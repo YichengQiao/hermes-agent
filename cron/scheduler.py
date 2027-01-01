@@ -2769,7 +2769,7 @@ def _compose_run_delivery(
     """Text to deliver for a finished run. Returns ``(deliver_content, blocked_config,
     silent_alert, incident_acked, failure_incident_id)``; ``silent_alert``: an alert-once marker
     says the operator was already told, deliver nothing. ``agent_declared``: *error* is the
-    agent's own ``[CRON_FAILURE]`` evidence, delivered verbatim."""
+    agent's own ``[CRON_FAILURE]`` evidence, kept in full in the run document."""
     err = str(error) if error else ""
     runtime_error = "" if agent_declared else err  # An agent may quote a previous preflight error.
     # Head only (``_blocked_config_result``): a marker later in the text is captured output quoting it.
@@ -2796,10 +2796,10 @@ def _compose_run_delivery(
         elif agent_declared:
             # The agent already diagnosed the failure in prose; the summarizer's substring
             # heuristics would re-diagnose it ("timed out" -> blame the model service, "401" ->
-            # "sign in again") and attach the wrong remediation. Deliver the evidence as-is.
-            from cron.scheduler_failure_copy import generic_failure_notice
+            # "sign in again") and attach the wrong remediation. Keep the agent's own explanation.
+            from cron.scheduler_failure_copy import agent_failure_reason, generic_failure_notice
             deliver_content = generic_failure_notice(
-                job.get("name") or job["id"], job["id"], err.strip().rstrip("."),
+                job.get("name") or job["id"], job["id"], agent_failure_reason(err),
             ) + _failure_streak_nudge(job)
         else:
             from cron.quota_hold import hold_notice

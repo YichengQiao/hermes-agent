@@ -154,6 +154,25 @@ def provider_failure_notice(
     )
 
 
+# A child can return a saved cron document or a Python traceback after its explanation.
+# Match standalone block boundaries so prose quoting a heading stays readable.
+_FAILURE_DIAGNOSTICS = re.compile(
+    r"(?m)^[ \t]*(?:# Cron Job:[^\n]*\n\n\*\*Job ID:\*\*|## Prompt[ \t]*$|"
+    r"## Error\n\n```|(?:```[\w-]*[ \t]*\n[ \t]*)?Traceback \(most recent call last\):[ \t]*$)"
+)
+
+
+def agent_failure_reason(evidence: str) -> str:
+    """Keep the agent's diagnosis in chat. The saved run retains the entire response."""
+    if block := _FAILURE_DIAGNOSTICS.search(evidence):
+        evidence = evidence[:block.start()]
+    reason = evidence.strip().rstrip(".")
+    if len(reason) > 400:
+        suffix = " [truncated]"
+        return reason[:400 - len(suffix)].rstrip() + suffix
+    return reason or "Cron agent reported failure"
+
+
 def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> str:
     """Unclassified failure: the cleaned error text plus where to look and what to do."""
     return (

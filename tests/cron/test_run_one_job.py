@@ -60,6 +60,7 @@ def test_run_one_job_agent_declared_failure_uses_failure_bookkeeping(monkeypatch
 
 
 @pytest.mark.parametrize("evidence", [
+    "The child reported HTTP 401.\nSee the ## Prompt heading and Traceback in yesterday's log.",
     "The export subagent timed out after 30 minutes waiting on the database.",
     "Yesterday's export logged [blocked_config] before the worker stopped.",
     "Yesterday's export logged [blocked_config:silent] before the worker stopped.",
@@ -83,6 +84,36 @@ def test_run_one_job_agent_declared_failure_is_delivered_verbatim(monkeypatch, e
     assert "model service" not in delivered[0]
     (incident,) = list_incidents()
     assert (incident["failure_type"], incident["error"]) == ("agent", evidence)
+
+
+@pytest.mark.parametrize(("evidence", "reason"), [
+    ("Export stopped.\n\n## Prompt\n\n" + "task " * 1400, "Export stopped"),
+    ("Export stopped.\nTraceback (most recent call last):\n  File \"child.py\", line 7", "Export stopped"),
+    ("## Prompt\n\nRun the daily export.", "Cron agent reported failure"),
+    ("Export stopped.\n\n## Error\n\n```\nTraceback (most recent call last):\nchild failed\n```", "Export stopped"),
+    ("Export stopped.\n# Cron Job: export\n\n**Job ID:** demo\n## Prompt\n\nRun the export.", "Export stopped"),
+    ("Export stopped.\n```python\nTraceback (most recent call last):\nchild failed\n```", "Export stopped"),
+    ("x" * 400, "x" * 400),
+    ("x" * 5000, "x" * 388 + " [truncated]"),
+], ids=["prompt", "traceback", "only-prompt", "error-block", "document", "fenced", "at-limit", "long"])
+def test_declared_failure_keeps_diagnostics_in_the_run_file(monkeypatch, evidence, reason):
+    from pathlib import Path
+
+    from cron import delivery_queue, incidents, jobs
+    from cron.scheduler_failure_copy import generic_failure_notice
+
+    job = jobs.create_job(prompt="export", name="nightly export", schedule="every 1h", deliver="telegram:123")
+    answer = f"[CRON_FAILURE]\n{evidence}"
+    document = f"## Response\n\n{answer}\n"
+    monkeypatch.setattr(s, "run_job", lambda *a, **kw: (True, document, answer, None))
+
+    assert s.run_one_job(job)
+    queued = delivery_queue.get_status(job["execution_id"])
+    assert queued["for_failure"]
+    incident, = incidents.list_incidents()
+    assert incident["failure_type"] == "agent"
+    assert Path(incident["output_file"]).read_text(encoding="utf-8") == document
+    assert queued["content"] == generic_failure_notice(job["name"], job["id"], reason)
 
 
 def test_run_one_job_marker_mentioned_in_report_stays_successful(monkeypatch):

@@ -187,6 +187,10 @@ def _region_quotable(msg: Message) -> _Quotable | None:
     return _Quotable(content, is_before_summary(msg), row)
 
 
+def _quote_block(text: str, old: bool) -> str:
+    return (f"{OLD_QUOTE_LABEL}\n" if old else "") + "> " + text.replace("\n", "\n> ")
+
+
 def _build_verbatim_user_section(
     turns: list[Message], *, opening_only: bool = False, carried: Sequence[CarriedQuote] = (),
 ) -> str:
@@ -221,7 +225,7 @@ def _build_verbatim_user_section(
             return False  # no room for marker + content: a marker-only quote would overshoot the budget
         text = elide(text, min(limit, room))
         quoted.update(text.splitlines())  # only lines that survived the cap count as quoted
-        collected.append((f"{OLD_QUOTE_LABEL}\n" if item.old else "") + "> " + text.replace("\n", "\n> "))
+        collected.append(_quote_block(text, item.old))
         used += len(text)
         return True
 
@@ -250,6 +254,37 @@ class CarriedSections:
 
     quotes: tuple[CarriedQuote, ...] = ()  # newest first, as rendered
     anchors: tuple[AnchorEntry, ...] = ()  # rank order, counts included
+
+    def user_section(self, turns: list[Message], *, fallback_budget: int) -> str:
+        """The model-written narrative tracks changes to the brief. A fallback has only a clipped snapshot."""
+        if not fallback_budget or not self.quotes:
+            return _build_verbatim_user_section(turns, carried=self.quotes[-1:])
+        section = _build_verbatim_user_section(turns, carried=self._fallback_quotes(fallback_budget))
+        # Keep the caveat in the rebuilt section so it cannot accumulate in successive snapshots.
+        return section + (
+            "\n(Later changes or cancellations may be missing. Verify the latest instructions "
+            "before acting on earlier requests.)"
+        )
+
+    def _fallback_quotes(self, budget: int) -> tuple[CarriedQuote, ...]:
+        """Keep the opening brief plus whole quotes near it and near the latest request.
+
+        A fallback cannot tell which message revises the brief. Reserve half the extra space for
+        recent changes, then spend the remainder from the opening end. Count the historical labels
+        too: on short messages they can cost more than the text itself.
+        """
+        def cost(quote: CarriedQuote) -> int:
+            return len(_quote_block(quote.text, old=True)) + len("\n\n")
+
+        recent, early = 0, len(self.quotes) - 1
+        used = 0
+        while recent < early and used + cost(self.quotes[recent]) <= budget // 2:
+            used += cost(self.quotes[recent])
+            recent += 1
+        while recent < early and used + cost(self.quotes[early - 1]) <= budget:
+            early -= 1
+            used += cost(self.quotes[early])
+        return self.quotes[:recent] + self.quotes[early:]
 
 
 def _code_built_section_spans(text: str) -> list[tuple[int, int, str]]:

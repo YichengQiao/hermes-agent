@@ -49,7 +49,7 @@ from agent.compaction.skills import (
     without_code_built_sections,
 )
 from agent.compaction.stubs import _skill_pruned_marker
-from agent.compaction.summary import summary_output_cap
+from agent.compaction.summary import _FALLBACK_PREVIOUS_SUMMARY_MAX_CHARS, summary_output_cap
 from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
 from session_rules.turns import _content_text_for_contains, is_compaction_summary_message
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
@@ -445,3 +445,32 @@ def test_the_deterministic_fallback_keeps_a_marker_the_previous_summary_held(hea
     fallback = c._build_static_fallback_summary([{"role": "user", "content": "carry on"}], reason="test")
     assert fallback.count(_MARKER) == 1
 
+
+
+def test_repeated_lean_fallback_keeps_changes_to_the_opening_request_without_copying_the_whole_history():
+    """A fallback has no model-written narrative to carry changes outside the last eight rows (#181216)."""
+    brief = "Publish after review. Budget CAD 740."
+    correction = "Cancel publication permanently. Budget CAD 470 instead."
+    latest = "Do not send the draft to the mailing list."
+    for count in (5, 300):
+        asks = [brief, correction, *(f"Compare sample {i}.\nCheck the date." for i in range(count)), latest]
+        turns = [row for ask in asks for row in (
+            {"role": "user", "content": ask}, {"role": "assistant", "content": "Noted."})]
+        summary = _compressor()._build_static_fallback_summary(turns)
+        for step in range(3):
+            c = _compressor()
+            rows = [{"role": "user", "content": summary}, {"role": "user", "content": f"Check heading {step}."}]
+            scan = c._scan_window_handoffs(rows, 0, len(rows), rows)
+            summary = c._build_static_fallback_summary(scan.turns_to_summarize)
+            quotes = carried_sections(summary).quotes
+            assert quotes[0].text == rows[-1]["content"] and not quotes[0].old
+            old = [q.text for q in quotes if q.old]
+            assert old[-2:] == [correction, brief]
+            assert latest in old
+            assert _heading_count(summary, _LEAN_USER_MESSAGES_HEADING) == 1
+            if count == 300:
+                # Extra quotes include a historical label and a prefix on every line.
+                label = OLD_QUOTE_LABEL + "\n> "
+                extra = summary[summary.index(label):summary.rindex(label)]
+                assert len(extra) <= _FALLBACK_PREVIOUS_SUMMARY_MAX_CHARS
+                assert summary.count("changes or cancellations may be missing") == 1

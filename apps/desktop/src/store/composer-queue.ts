@@ -455,8 +455,29 @@ export const simulateComposerQueueReloadForTests = (): void => {
  */
 export const $parkedQueueSessions = atom<Record<string, true>>({})
 
+/** A canonical pending snapshot's place in its session's event order: the replay epoch and the
+ *  event sequence it reflects (a live `session.info` frame's own seq, or a resume snapshot's
+ *  `last_sequence`, both read under the owner's event-stream lock). */
+export interface PendingSnapshotFence {
+  epoch: string
+  sequence: number
+}
+
+// Sequence numbers only order snapshots within one replay epoch.
+export const predatesPendingSnapshot = (fence?: PendingSnapshotFence, seen?: PendingSnapshotFence) =>
+  Boolean(fence && seen && fence.epoch === seen.epoch && fence.sequence < seen.sequence)
+
+// A boolean queue_held reports the owner's capability even when false. Keep the fence with
+// the right to release a park so a delayed snapshot cannot undo a Stop after key migration.
+const ownerHolds = new Map<string, { fence?: PendingSnapshotFence; ownsPark: boolean }>()
+
 const setParked = (sid: string, parked: boolean) => {
   const current = $parkedQueueSessions.get()
+  const owner = ownerHolds.get(sid)
+
+  if (!parked && owner) {
+    owner.ownsPark = false
+  }
 
   if (Boolean(current[sid]) === parked) {
     return
@@ -938,30 +959,39 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: 
   delete next[from]
   next[to] = [...target, ...pending.filter(entry => !onTarget.has(entry.id))]
 
+  // Park the destination before publishing the moved cards to auto-drain subscribers.
+  migrateQueueHold(from, to)
   commit(next, from, to)
-
-  // The park is a property of the entries the user halted — it re-homes with
-  // them. Without this, a backend bounce right after Stop would shed the park
-  // and auto-send the exact prompts the user just held back.
-  if ($parkedQueueSessions.get()[from]) {
-    setParked(from, false)
-    setParked(to, true)
-  }
+  setParked(from, false)
 
   return true
 }
 
-// Sessions whose owner reports `queue_held` in its pending snapshots: it holds its own FIFO on a
-// Stop (`session.interrupt` `hold_queue`), so a server row can be shown paused. Sessions it holds now
-// are also in `ownerHeld`, so the owner's release (Resume or new input from any window) unparks here.
-const ownerHoldsQueue = new Set<string>()
-const ownerHeld = new Set<string>()
+function migrateQueueHold(from: string, to: string): void {
+  const source = ownerHolds.get(from)
+  const destination = ownerHolds.get(to)
+  const localStop = (isQueueParked(from) && !source?.ownsPark) || (isQueueParked(to) && !destination?.ownsPark)
+
+  // A newer snapshot wins. Without a common sequence, neither key can prove the other resumed.
+  const sourceOlder = predatesPendingSnapshot(source?.fence, destination?.fence)
+  const targetOlder = predatesPendingSnapshot(destination?.fence, source?.fence)
+  const held = Boolean((source?.ownsPark && !sourceOlder) || (destination?.ownsPark && !targetOlder))
+
+  if (source || destination) {
+    const fence = targetOlder ? source?.fence : destination?.fence ?? source?.fence
+
+    ownerHolds.delete(from)
+    ownerHolds.set(to, { fence, ownsPark: held && !localStop })
+  }
+
+  setParked(to, localStop || held)
+}
 
 /** Whether the session's owner holds its queue on a Stop (it has said so in a pending snapshot). */
 export const ownerHoldsQueueOf = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
 
-  return Boolean(sid && ownerHoldsQueue.has(sid))
+  return Boolean(sid && ownerHolds.has(sid))
 }
 
 /**
@@ -976,7 +1006,7 @@ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
   const queue = sid ? queueFor(sid) : []
 
-  if (!sid || queue.length === 0 || (!ownerHoldsQueue.has(sid) && queue.every(entry => entry.serverStatus))) {
+  if (!sid || queue.length === 0 || (!ownerHolds.has(sid) && queue.every(entry => entry.serverStatus))) {
     return false
   }
 
@@ -987,20 +1017,30 @@ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
 
 /** Mirror the owner's `queue_held` (pending snapshots): its hold parks the panel, its release
  *  lifts a park it made. A park this window made for local entries is left alone. */
-export const reconcileOwnerQueueHold = (key: string | null | undefined, held: unknown): void => {
+export const reconcileOwnerQueueHold = (
+  key: string | null | undefined,
+  held: unknown,
+  fence?: PendingSnapshotFence
+): void => {
   const sid = sidOf(key)
 
   if (!sid || typeof held !== 'boolean') {
     return
   }
 
-  ownerHoldsQueue.add(sid)
+  const previous = ownerHolds.get(sid)
 
-  if (held) {
-    ownerHeld.add(sid)
-    setParked(sid, true)
-  } else if (ownerHeld.delete(sid)) {
-    setParked(sid, false)
+  if (predatesPendingSnapshot(fence, previous?.fence)) {
+    return
+  }
+
+  // A repeated hold cannot claim a local park that was already protecting this window's entries.
+  const localStop = isQueueParked(sid) && !previous?.ownsPark && queueFor(sid).some(entry => !entry.serverStatus)
+
+  ownerHolds.set(sid, { fence: fence ?? previous?.fence, ownsPark: held && !localStop })
+
+  if (held || previous?.ownsPark) {
+    setParked(sid, held)
   }
 }
 

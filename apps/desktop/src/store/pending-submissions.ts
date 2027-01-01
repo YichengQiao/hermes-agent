@@ -6,6 +6,8 @@ import { noteListedSubmissions } from './admitted-submissions'
 import type { ComposerAttachment } from './composer'
 import {
   getQueuedPrompts,
+  type PendingSnapshotFence,
+  predatesPendingSnapshot as predates,
   type QueuedPromptEntry,
   queuedSubmissionId,
   reconcileOwnerQueueHold,
@@ -55,14 +57,6 @@ export const sentCardAttachments = (entry: QueuedPromptEntry): SentAttachment[] 
 
 export const toSentAttachments = (attachments: ComposerAttachment[]): SentAttachment[] | undefined =>
   attachments.length ? attachments.map(({ id, kind, label, path }) => ({ id, kind, label, path })) : undefined
-
-/** A canonical pending snapshot's place in its session's event order: the replay epoch and the
- *  event sequence it reflects (a live `session.info` frame's own seq, or a resume snapshot's
- *  `last_sequence`, both read under the owner's event-stream lock). */
-export interface PendingSnapshotFence {
-  epoch: string
-  sequence: number
-}
 
 const entryKey = (session: string, id: string) => `${ENTRY_PREFIX}${JSON.stringify([session, id])}`
 // What every entryKey of one session starts with, so a read picks its keys without parsing the rest.
@@ -342,14 +336,6 @@ function collectReceipts(value: RawReceipts, known: Record<string, PendingSubmis
   return { receipts, admissionByInput }
 }
 
-// Only a snapshot at least as new as the one that last listed an admission proves it left the
-// pending set. An OLDER snapshot of the same numbering (a delayed resume answer, a replayed frame)
-// predates it; its absence there says nothing. A different epoch is a later numbering (owner
-// restart, evicted ring): sequences cannot be compared, and the current owner is authoritative.
-// An unfenced snapshot (legacy shape) keeps the previous absence rule.
-const predates = (fence: PendingSnapshotFence | undefined, seen: PendingSnapshotFence | undefined) =>
-  Boolean(fence && seen && fence.epoch === seen.epoch && fence.sequence < seen.sequence)
-
 function projectQueue(
   current: QueuedPromptEntry[],
   receipts: Map<string, PendingSubmission>,
@@ -501,23 +487,7 @@ export function reconcilePendingSubmissions(
     writeSessionQueue(key, next)
   }
 
-  reconcileQueueHold(key, held, fence)
-}
-
-// The newest snapshot fence each queue's hold was read from: the hold has no per-row fence, so a
-// delayed older snapshot must not lift (or set) the pause a newer one reported.
-const holdFences = new Map<string, PendingSnapshotFence>()
-
-function reconcileQueueHold(key: string, held: unknown, fence?: PendingSnapshotFence): void {
-  if (typeof held !== 'boolean' || predates(fence, holdFences.get(key))) {
-    return
-  }
-
-  if (fence) {
-    holdFences.set(key, fence)
-  }
-
-  reconcileOwnerQueueHold(key, held)
+  reconcileOwnerQueueHold(key, held, fence)
 }
 
 /** Project a runtime info snapshot's pending set (and its queue hold) onto `storedId`'s queue. */

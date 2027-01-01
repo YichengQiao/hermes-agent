@@ -5,11 +5,20 @@ import { CanonicalDesktopProtocol } from '@/api/canonical-protocol'
 import { handleSessionInfoEvent } from '@/app/session/hooks/use-message-stream/gateway-event/session-info'
 import type { GatewayEventContext } from '@/app/session/hooks/use-message-stream/gateway-event/types'
 import { applyRuntimeInfo } from '@/app/session/hooks/use-session-actions/utils'
-import { isSteerableEntry } from '@/store/composer-queue'
 import { pageStorage } from '@/test/page-storage'
 import type { SessionInfo } from '@/types/hermes'
 
-import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts, migrateQueuedPrompts } from './composer-queue'
+import {
+  $queuedPromptsBySession,
+  enqueueQueuedPrompt,
+  getQueuedPrompts,
+  isQueueParked,
+  isSteerableEntry,
+  migrateQueuedPrompts,
+  ownerHoldsQueueOf,
+  parkQueuedPrompts,
+  unparkQueuedPrompts
+} from './composer-queue'
 import {
   dropPendingSubmissions,
   readPendingSubmissions,
@@ -253,23 +262,65 @@ it('projects a compressed tip snapshot onto the lineage key the panel reads', ()
   }
 })
 
+it.each(['empty', 'unfenced', 'newer'])('moves an owner hold onto a %s destination', mode => {
+  const listed = [{ admission_id: 'a', status: 'queued', user: 'later' }]
+  const from = `before-${mode}`
+  const to = `after-${mode}`
+  const fence = (sequence: number) => (mode === 'newer' ? { epoch: 'e', sequence } : undefined)
+
+  if (mode !== 'empty') {
+    reconcilePendingSubmissions(to, listed, fence(11), false)
+  }
+  reconcilePendingSubmissions(from, listed, fence(10), true)
+  migrateQueuedPrompts(from, to)
+  expect(ownerHoldsQueueOf(from)).toBe(false)
+  expect(ownerHoldsQueueOf(to)).toBe(true)
+  expect(isQueueParked(from)).toBe(false)
+  expect(isQueueParked(to)).toBe(mode !== 'newer')
+
+  reconcilePendingSubmissions(to, listed, fence(12), false)
+  expect(isQueueParked(to)).toBe(false)
+  expect(getQueuedPrompts(to).map(entry => entry.id)).toEqual(['a'])
+})
+
+it('an owner release after migration leaves the destination’s local Stop in force', () => {
+  const listed = [{ admission_id: 'b', status: 'queued', user: 'later' }]
+
+  enqueueQueuedPrompt('local-stop', { attachments: [], text: 'wait' })
+  parkQueuedPrompts('local-stop')
+  reconcilePendingSubmissions('moving', listed, undefined, true)
+  migrateQueuedPrompts('moving', 'local-stop')
+  reconcilePendingSubmissions('local-stop', listed, undefined, true)
+  reconcilePendingSubmissions('local-stop', listed, undefined, false)
+  expect(isQueueParked('local-stop')).toBe(true)
+  expect(getQueuedPrompts('local-stop').map(entry => entry.text)).toEqual(['wait', 'later'])
+  unparkQueuedPrompts('local-stop')
+})
+
 // The tip->root row can load after a snapshot was already journaled under the tip. The fence that
 // snapshot recorded must follow the card to the root, or a delayed older empty one hides it.
 it('late lineage discovery keeps the ordering fence: an older empty snapshot leaves the card', () => {
+  const listed = [{ admission_id: 'x', status: 'queued', user: 'waiting' }]
+
   try {
-    reconcilePendingSubmissions('tip', [{ admission_id: 'x', status: 'queued', user: 'waiting' }], { epoch: 'e', sequence: 10 })
-    expect(getQueuedPrompts('tip').map(entry => entry.id)).toEqual(['x'])
+    reconcilePendingSubmissions('held-tip', listed, { epoch: 'e', sequence: 10 }, true)
+    expect(getQueuedPrompts('held-tip').map(entry => entry.id)).toEqual(['x'])
 
-    $sessions.set([{ id: 'tip', _lineage_root_id: 'root' } as SessionInfo])
-    migrateQueuedPrompts('tip', 'root')
+    $sessions.set([{ id: 'held-tip', _lineage_root_id: 'held-root' } as SessionInfo])
+    migrateQueuedPrompts('held-tip', 'held-root')
 
-    reconcilePendingSubmissions('tip', [], { epoch: 'e', sequence: 7 })
-    expect(getQueuedPrompts('root').map(entry => [entry.id, entry.serverStatus])).toEqual([['x', 'queued']])
-    expect(readPendingSubmissions('root').x?.status).toBe('queued')
+    reconcilePendingSubmissions('held-tip', [], { epoch: 'e', sequence: 7 }, false)
+    expect(getQueuedPrompts('held-root').map(entry => [entry.id, entry.serverStatus])).toEqual([['x', 'queued']])
+    expect(readPendingSubmissions('held-root').x?.status).toBe('queued')
+    expect(ownerHoldsQueueOf('held-root')).toBe(true)
+    expect(isQueueParked('held-root')).toBe(true)
+
+    reconcilePendingSubmissions('held-tip', listed, { epoch: 'e', sequence: 11 }, false)
+    expect(isQueueParked('held-root')).toBe(false)
 
     // A current empty snapshot still retires it.
-    reconcilePendingSubmissions('tip', [], { epoch: 'e', sequence: 12 })
-    expect(getQueuedPrompts('root')).toEqual([])
+    reconcilePendingSubmissions('held-tip', [], { epoch: 'e', sequence: 12 }, false)
+    expect(getQueuedPrompts('held-root')).toEqual([])
   } finally {
     $sessions.set([])
   }

@@ -30,7 +30,7 @@ except ImportError:
     except ImportError:
         msvcrt = None
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, TypedDict, Union
 
 # Must precede repo-level imports: standalone invocations (e.g. module reload after
 # `hermes update`) otherwise fail with ModuleNotFoundError for hermes_time et al.
@@ -1623,6 +1623,16 @@ def _claim_model(job: dict) -> Optional[str]:
         return _load_cron_job_config(job, job["id"], job.get("name") or job["id"]).model
     except (RuntimeError, ConfigBackendUnavailable):
         return None
+
+
+class _ExecutionModelFields(TypedDict, total=False):
+    model: str
+
+
+def _execution_model_fields(job: dict) -> _ExecutionModelFields:
+    """Only override the claim when the worker supplied a model."""
+    model = job.get("_execution_model")
+    return {"model": model} if model else {}
 
 
 def _load_prefill_messages(cfg: dict, job_id: str) -> Optional[list]:
@@ -3328,10 +3338,9 @@ def _run_one_job_body(
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
         try:
-            model = job.get("_execution_model")
             finish_execution(
                 execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
-                **({"model": model} if model else {}))
+                **_execution_model_fields(job))
         except Exception as record_err:
             logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
         if not contained:

@@ -135,7 +135,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
     finished = finish(
         execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome,
-        model=job.get("_execution_model"))
+        **scheduler._execution_model_fields(job))
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

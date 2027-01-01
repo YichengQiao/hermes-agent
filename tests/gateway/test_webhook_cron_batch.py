@@ -158,3 +158,76 @@ async def test_disconnect_closes_runner_immediately_without_waiting_on_long_runn
     await _settle(adapter)
     assert cleaned == [True]
     assert adapter._runner is None
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_running_and_waiting_events_once(monkeypatch):
+    """The first run is interrupted after claiming its batch, with a second already due."""
+    adapter, cli = _client({"max_events": 1})
+    entered = asyncio.Event()
+
+    async def interrupted(*args):
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(adapter, "_fire_cron_job", interrupted)
+    async with cli:
+        assert (await _post(cli, "d-1", 1))[0] == 202
+        await asyncio.wait_for(entered.wait(), 5)
+        assert (await _post(cli, "d-2", 2))[0] == 202
+        assert (await _post(cli, "d-3", 3))[0] == 429
+        await adapter.disconnect()
+    active = adapter._batcher._running[("", "triage")]
+    active.cancel()
+    await asyncio.gather(active, return_exceptions=True)
+
+    fired = []
+
+    async def run(job, context, route, profile):
+        fired.append((job, context))
+        return {"claimed": True, "success": True}
+
+    for _ in range(2):
+        restarted, client = _client({"max_events": 1})
+        monkeypatch.setattr(restarted, "_fire_cron_job", run)
+        async with client:
+            assert await restarted.connect()
+            try:
+                await _settle(restarted)
+                assert (await _post(client, "d-1", 1))[1]["status"] == "duplicate"
+            finally:
+                await restarted.disconnect()
+        assert len(fired) == 2
+    for i, (job, context) in enumerate(fired, 1):
+        assert job == "triage"
+        assert f"ticket {i}: issue {i}" in context
+        assert "may already" in context
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_redirect_a_queued_event_to_a_replacement_job(monkeypatch):
+    adapter, cli = _client({"window_seconds": 300})
+    async with cli:
+        # A failed receipt must leave neither ghost work nor a poisoned delivery ID.
+        with patch("gateway.platforms.webhook_replay.atomic_json_write", side_effect=OSError("disk full")):
+            assert (await _post(cli, "held", 1))[0] == 503
+        assert (await _post(cli, "held", 1))[0] == 202
+        adapter._batcher._pending[("", "triage")].timer.cancel()
+
+    fired = []
+
+    async def run(job, *args):
+        fired.append(job)
+        return {"claimed": True, "success": True}
+
+    for target in ("other", "triage"):
+        restarted, client = _client({"window_seconds": 300})
+        restarted._routes["tickets"]["cron_job"] = target
+        monkeypatch.setattr(restarted, "_fire_cron_job", run)
+        async with client:
+            assert await restarted.connect()
+            try:
+                await _settle(restarted)
+            finally:
+                await restarted.disconnect()
+        assert fired == (["triage"] if target == "triage" else [])

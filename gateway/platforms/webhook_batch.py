@@ -21,6 +21,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
+from gateway.platforms import webhook_batch_store
+from hermes_constants import get_hermes_home
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_WINDOW_SECONDS = 30.0
@@ -63,6 +66,7 @@ class QueuedEvent:
     event_type: str
     prompt: str
     render: Optional[Callable[[int], str]] = None  # the same prompt held to a character limit
+    recovered: bool = False
 
 
 @dataclass
@@ -155,15 +159,25 @@ class CronEventBatcher:
         task = asyncio.create_task(self._run_then_next(key, batch.events))
         self._running[key] = task
 
-    async def _run_then_next(self, key: tuple[str, str], events: list[QueuedEvent]) -> None:
+    def restore(self, key: tuple[str, str], events: list[QueuedEvent], limit: int) -> None:
+        # Reconnecting the same adapter must not race its still-live worker.
+        if key not in self._running and key not in self._pending:
+            self._running[key] = asyncio.create_task(self._run_then_next(key, events, limit))
+
+    async def _run_then_next(self, key: tuple[str, str], events: list[QueuedEvent], limit: int = 0) -> None:
         try:
-            await self._run(key, events)
+            if limit:
+                # A restart can find both a full running batch and a full waiting batch.
+                for start in range(0, len(events), limit):
+                    await self._run(key, events[start:start + limit])
+            else:
+                await self._run(key, events)
         except Exception:
             logger.exception("[webhook] batched run failed job=%s profile=%s", key[1], key[0])
         finally:
-            self._running.pop(key, None)
+            worker = self._running.pop(key)
             nxt = self._pending.get(key)
-            if nxt is not None and nxt.ready:
+            if nxt is not None and nxt.ready and not worker.cancelling():
                 self._settle(key, nxt)
 
     async def flush_all(self) -> None:
@@ -199,14 +213,95 @@ def batch_context(events: list[QueuedEvent]) -> str:
     return "\n\n".join(parts)
 
 
+def _recovered_event(row: dict) -> QueuedEvent:
+    # The payload and rendering closure are gone. Keep oversized inputs readable under
+    # the same shared limit, with the complete rendered text saved in the routed home.
+    def render(limit):
+        from agent.hook_output_spill import spill_injected
+        return spill_injected(row["prompt"], source="recovered webhook event", limit=limit,
+                              head=max(1, limit * 3 // 4), tail=max(1, limit // 4))
+
+    return QueuedEvent(row["delivery_id"], row["route_name"], row["event_type"], row["prompt"], render,
+                       recovered=True)
+
+
+def _still_routed(adapter, name, key):
+    route = adapter._routes.get(name)
+    return (route and route.get("enabled", True) is not False and isinstance(route.get("batch"), dict)
+            and str(route.get("cron_job")) == key[1] and adapter._route_allows_profile(route, key[0] or None))
+
+
+async def load_cron_batches(adapter):
+    """Only recover subscriptions still served by this listener for the same profile and job."""
+    routes = {name: route for name, route in adapter._routes.items() if route.get("enabled", True) is not False
+              and route.get("cron_job") and isinstance(route.get("batch"), dict)}
+    if not routes:
+        return {}
+    profiles = [None]
+    if getattr(getattr(adapter.gateway_runner, "config", None), "multiplex_profiles", False):
+        from hermes_cli.profiles import profiles_to_serve
+        served = await asyncio.to_thread(profiles_to_serve, multiplex=True)
+        profiles.extend(name for name, _ in served if any(adapter._route_allows_profile(r, name) for r in routes.values()))
+    batches = {}
+    for profile in profiles:
+        with adapter._profile_scope(profile):
+            rows = await asyncio.to_thread(webhook_batch_store.load, get_hermes_home())
+        for row in rows:
+            route = routes.get(row["route_name"])
+            key = batch_key(profile, row["job"])
+            if not route or row["profile"] != key[0] or not _still_routed(adapter, row["route_name"], key):
+                continue
+            limit = route["batch"].get("max_events") or DEFAULT_MAX_EVENTS
+            events, previous = batches.get(key, ([], limit))
+            events.append(_recovered_event(row))
+            batches[key] = events, min(previous, limit)
+    return batches
+
+
+def _waiting_for_owner(job_ref):
+    from cron.jobs import is_job_runnable, resolve_job_ref
+    job = resolve_job_ref(job_ref)
+    return job and is_job_runnable(job) and job.get("fire_claim")
+
+
+async def _fire_batch(adapter, key, events, context):
+    # After a host change the old fire claim can live until its TTL. Do not steal it,
+    # release an already-accepted delivery, or require another restart to try again.
+    profile = key[0] or None
+    delay = 2
+    while True:
+        result = await adapter._fire_cron_job(key[1], context, events[0].route_name, profile)
+        if not events[0].recovered or not result or result.get("claimed") or not adapter.is_connected:
+            return result
+        with adapter._profile_scope(profile):
+            if not await asyncio.to_thread(_waiting_for_owner, key[1]):
+                return result
+        await asyncio.sleep(delay)
+        if not adapter.is_connected:
+            return None
+        adapter._reload_dynamic_routes()
+        if any(not _still_routed(adapter, event.route_name, key) for event in events):
+            return None
+        delay = min(delay * 2, 30)
+
+
 async def run_cron_batch(adapter, key: tuple[str, str], events: list[QueuedEvent]) -> None:
     """Fire the job once for the batch; when the run is not claimed (job busy, paused, missing) give
     the delivery ids back so the provider's retries are accepted instead of dropped as duplicates."""
     profile = key[0] or None
     with adapter._profile_scope(profile):  # a trimmed event is saved in the routed profile's home
+        home = get_hermes_home()
         context = batch_context(events)
-    result = await adapter._fire_cron_job(key[1], context, events[0].route_name, profile)
-    if not (result or {}).get("claimed"):
+    if events[0].recovered:
+        context = ("Recovered after a gateway restart. Some events may already have been handled. "
+                   "Check for prior effects before repeating actions.\n\n" + context)
+    result = await _fire_batch(adapter, key, events, context)
+    if result is None or (events[0].recovered and not result.get("claimed")):
+        # Unknown outcome or a disabled job. Keep the inputs until they can be recovered.
+        logger.warning("[webhook] Keeping unfinished batch for job=%s profile=%s", key[1], key[0] or "default")
+        return
+    await asyncio.to_thread(webhook_batch_store.finish, home, events)
+    if not result.get("claimed"):
         by_route: dict[str, list[str]] = {}
         for e in events:
             by_route.setdefault(e.route_name, []).append(e.delivery_id)
@@ -219,11 +314,13 @@ async def queue_cron_event(adapter, route_config: dict, route_name: str, event_t
                            render: Optional[Callable[[int], str]] = None):
     from aiohttp import web  # lazy: the adapter is only constructed when aiohttp is installed
     job_ref = str(route_config["cron_job"])
-    state = adapter._batcher.add(batch_key(profile, job_ref),
-                                 QueuedEvent(delivery_id, route_name, event_type, prompt, render), route_config["batch"])
+    event = QueuedEvent(delivery_id, route_name, event_type, prompt, render)
+    state = adapter._batcher.add(batch_key(profile, job_ref), event, route_config["batch"])
     body = {"route": route_name, "cron_job": job_ref, "event": event_type, "delivery_id": delivery_id,
             "pending": state["pending"], "running": state["running"]}
     if state.get("full"):
+        with adapter._profile_scope(profile):
+            await asyncio.to_thread(webhook_batch_store.forget, get_hermes_home(), route_name, delivery_id)
         await adapter._release_deliveries(profile, route_name, (delivery_id,))
         return web.json_response({**body, "status": "error", "error": "Batch queue is full"}, status=429)
     return web.json_response({**body, "status": "queued"}, status=202)

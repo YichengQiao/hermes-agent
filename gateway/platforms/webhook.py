@@ -47,7 +47,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.tcp_site import start_tcp_site
 from gateway.platforms import webhook_replay
 from gateway.platforms.webhook_batch import (
-    CronEventBatcher, handle_batch_control, queue_cron_event, run_cron_batch, validate_batch_config)
+    CronEventBatcher, handle_batch_control, queue_cron_event, load_cron_batches, run_cron_batch, validate_batch_config)
 from gateway.platforms.webhook_coalesce import WebhookCoalescer, validate_coalesce_config
 from gateway.platforms.webhook_filters import DEFAULT_SCRIPT_TIMEOUT_SECONDS, WebhookRouteProcessor
 from gateway.platforms.webhook_mcp_events import (
@@ -341,6 +341,7 @@ class WebhookAdapter(BasePlatformAdapter):
         self._reload_dynamic_routes()
         for name, route in self._routes.items():
             self._validate_route(name, route)
+        batches = await load_cron_batches(self)
         # client_max_size enforces the cap on every read path, including chunked bodies without
         # Content-Length that bypass the header check.
         app = web.Application(client_max_size=self._max_body_bytes)
@@ -368,6 +369,8 @@ class WebhookAdapter(BasePlatformAdapter):
         logger.info("[webhook] Listening on %s:%d — routes: %s", self._host or "* (all interfaces, IPv4+IPv6)",
                     self._port, ", ".join(self._routes.keys()) or "(none configured)")
         self._wire_plugin_handlers(None)
+        for key, (events, limit) in batches.items():
+            self._batcher.restore(key, events, limit)
         return True
 
     async def disconnect(self) -> None:
@@ -470,7 +473,7 @@ class WebhookAdapter(BasePlatformAdapter):
         if len(self._seen_deliveries) > max(self._rate_limit * 2, 128):
             self._prune_seen_deliveries(now)
 
-    async def _claim_non_durable_delivery(self, identity: _WebhookDeliveryIdentity, home, now: float
+    async def _claim_non_durable_delivery(self, identity: _WebhookDeliveryIdentity, home, now: float, batch=None
                                           ) -> Optional[_WebResponse]:
         """None when this delivery may act; else the duplicate (or retryable storage-failure) reply.
 
@@ -486,7 +489,7 @@ class WebhookAdapter(BasePlatformAdapter):
                 return duplicate
             try:
                 receipt = await asyncio.to_thread(webhook_replay.claim, home, identity.route, identity.delivery_id,
-                                                  now, self._idempotency_ttl)
+                                                  now, self._idempotency_ttl, batch)
             except OSError:
                 logger.exception("[webhook] Could not persist the replay receipt for route %s", identity.route)
                 return _json_error("Replay receipt unavailable; retry this delivery", 503)
@@ -885,7 +888,10 @@ class WebhookAdapter(BasePlatformAdapter):
         # cannot re-arm it) is their replay defence.
         non_durable = bool(deliver_only or route_config.get("cron_job")
                            or isinstance(coalesce, dict))
-        if non_durable and (refused := await self._claim_non_durable_delivery(delivery_identity, receipt_home, now)):
+        batch = None
+        if route_config and route_config.get("cron_job") and isinstance(route_config.get("batch"), dict):
+            batch = dict(profile=profile or "", job=str(route_config["cron_job"]), event_type=event_type, prompt=prompt)
+        if non_durable and (refused := await self._claim_non_durable_delivery(delivery_identity, receipt_home, now, batch)):
             return refused
         if route_config is not None and route_config.get("cron_job"):
             if isinstance(route_config.get("batch"), dict):

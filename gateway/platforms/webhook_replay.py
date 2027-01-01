@@ -17,6 +17,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from gateway.platforms import webhook_batch_store
 from utils.files import atomic_json_write
 
 LEDGER_FILENAME = "webhook_replay_receipts.json"
@@ -75,7 +76,7 @@ def _read(path: Path) -> dict[str, float]:
     return receipts
 
 
-def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float) -> Receipt:
+def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float, batch: dict | None = None) -> Receipt:
     """Record a receipt for this route's delivery unless a fresh one already exists.
 
     Raises ``OSError`` (``LedgerUnavailable`` for an unreadable ledger) when the receipt cannot be
@@ -87,10 +88,18 @@ def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float) -> R
         receipts = {k: t for k, t in _read(path).items() if now - t < ttl}
         if key in receipts:
             return Receipt(fresh=False, at=receipts[key])
+        # Write the work first: a crash must never leave a receipt for a lost batch.
+        if batch is not None and not webhook_batch_store.save(home, route, delivery_id, now, batch):
+            return Receipt(fresh=False, at=now)
         receipts[key] = now
         if len(receipts) > MAX_RECEIPTS:
             receipts = dict(sorted(receipts.items(), key=lambda kv: kv[1])[-MAX_RECEIPTS:])
-        atomic_json_write(path, receipts, indent=None, mode=0o600)
+        try:
+            atomic_json_write(path, receipts, indent=None, mode=0o600)
+        except OSError:
+            if batch is not None:
+                webhook_batch_store.forget(home, route, delivery_id)
+            raise
         return Receipt(fresh=True, at=now)
 
 

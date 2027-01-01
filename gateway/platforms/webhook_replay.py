@@ -76,6 +76,38 @@ def _read(path: Path) -> dict[str, float]:
     return receipts
 
 
+def _live_receipts(path: Path, now: float, ttl: float) -> dict[str, float]:
+    return {k: t for k, t in _read(path).items() if now - t < ttl}
+
+
+def _write(path: Path, receipts: dict[str, float]) -> None:
+    if len(receipts) > MAX_RECEIPTS:
+        receipts = dict(sorted(receipts.items(), key=lambda kv: kv[1])[-MAX_RECEIPTS:])
+    atomic_json_write(path, receipts, indent=None, mode=0o600)
+
+
+def recover_batches(home: Path, now: float, ttl: float) -> list[dict]:
+    """Close the crash window between saving a batch event and recording its receipt.
+
+    After the worker finishes it removes the only other evidence of the delivery. Restore
+    missing receipts first, using the original arrival time so a restart never renews one.
+    """
+    path = home / LEDGER_FILENAME
+    with _lock:
+        rows = webhook_batch_store.load(home)
+        if not rows:
+            return []
+        receipts = _live_receipts(path, now, ttl)
+        size = len(receipts)
+        for row in rows:
+            at = _valid_timestamp(path, row["at"])
+            if now - at < ttl:
+                receipts.setdefault(_key(row["route_name"], row["delivery_id"]), at)
+        if len(receipts) > size:
+            _write(path, receipts)
+        return rows
+
+
 def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float, batch: dict | None = None) -> Receipt:
     """Record a receipt for this route's delivery unless a fresh one already exists.
 
@@ -85,17 +117,15 @@ def claim(home: Path, route: str, delivery_id: str, now: float, ttl: float, batc
     path = Path(home) / LEDGER_FILENAME
     key = _key(route, delivery_id)
     with _lock:
-        receipts = {k: t for k, t in _read(path).items() if now - t < ttl}
+        receipts = _live_receipts(path, now, ttl)
         if key in receipts:
             return Receipt(fresh=False, at=receipts[key])
         # Write the work first: a crash must never leave a receipt for a lost batch.
         if batch is not None and not webhook_batch_store.save(home, route, delivery_id, now, batch):
             return Receipt(fresh=False, at=now)
         receipts[key] = now
-        if len(receipts) > MAX_RECEIPTS:
-            receipts = dict(sorted(receipts.items(), key=lambda kv: kv[1])[-MAX_RECEIPTS:])
         try:
-            atomic_json_write(path, receipts, indent=None, mode=0o600)
+            _write(path, receipts)
         except OSError:
             if batch is not None:
                 webhook_batch_store.forget(home, route, delivery_id)

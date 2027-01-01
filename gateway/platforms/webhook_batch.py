@@ -18,10 +18,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
-from gateway.platforms import webhook_batch_store
+from gateway.platforms import webhook_batch_store, webhook_replay
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -245,7 +246,13 @@ async def load_cron_batches(adapter):
     batches = {}
     for profile in profiles:
         with adapter._profile_scope(profile):
-            rows = await asyncio.to_thread(webhook_batch_store.load, get_hermes_home())
+            try:
+                rows = await asyncio.to_thread(webhook_replay.recover_batches, get_hermes_home(),
+                                               time.time(), adapter._idempotency_ttl)
+            except OSError:
+                logger.exception("[webhook] Leaving batches on disk: receipt store unavailable for profile=%s",
+                                 profile or "default")
+                continue
         for row in rows:
             route = routes.get(row["route_name"])
             key = batch_key(profile, row["job"])

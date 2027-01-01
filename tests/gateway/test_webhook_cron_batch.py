@@ -231,3 +231,41 @@ async def test_restart_does_not_redirect_a_queued_event_to_a_replacement_job(mon
             finally:
                 await restarted.disconnect()
         assert fired == (["triage"] if target == "triage" else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True], ids=["missing", "old-delivery"])
+async def test_recovery_repairs_a_missing_receipt_without_extending_its_expiry(monkeypatch, expired):
+    """The process can stop after writing the event but before writing its replay receipt."""
+    import time
+
+    from gateway.platforms import webhook_batch_store, webhook_replay
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    accepted = time.time() - 90
+    adapter, cli = _client({"max_events": 1})
+    ttl = adapter._idempotency_ttl
+    if expired:
+        assert webhook_replay.claim(home, "tickets", "d-1", accepted - ttl, ttl).fresh
+    row = dict(profile="", job="triage", event_type="issues", prompt="issue 1")
+    assert webhook_batch_store.save(home, "tickets", "d-1", accepted, row)
+    fired = []
+
+    async def run(job, context, *args):
+        fired.append(context)
+        return {"claimed": True, "success": True}
+
+    monkeypatch.setattr(adapter, "_fire_cron_job", run)
+    async with cli:
+        assert await adapter.connect()
+        try:
+            await _settle(adapter)
+            assert len(fired) == 1 and not webhook_batch_store.load(home)
+            assert (await _post(cli, "d-1", 1))[1]["status"] == "duplicate"
+            await _settle(adapter)
+            assert len(fired) == 1
+        finally:
+            await adapter.disconnect()
+
+    assert webhook_replay.claim(home, "tickets", "d-1", accepted + ttl, ttl).fresh

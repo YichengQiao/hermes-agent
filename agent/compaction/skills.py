@@ -283,15 +283,18 @@ class CarriedSections:
         def cost(quote: CarriedQuote) -> int:
             return len(_quote_block(quote.text, old=True)) + len("\n\n")
 
-        recent, early = 0, len(self.quotes) - 1
-        used = 0
-        while recent < early and used + cost(self.quotes[recent]) <= budget // 2:
+        recent = used = 0
+        while recent < len(self.quotes) - 1 and used + cost(self.quotes[recent]) <= budget // 2:
             used += cost(self.quotes[recent])
             recent += 1
-        while recent < early and used + cost(self.quotes[early - 1]) <= budget:
-            early -= 1
-            used += cost(self.quotes[early])
-        return self.quotes[:recent] + self.quotes[early:]
+        # A long quote just after the brief must not block a shorter correction behind it.
+        early = []
+        for quote in reversed(self.quotes[recent:-1]):
+            size = cost(quote)
+            if used + size <= budget:
+                early.append(quote)
+                used += size
+        return self.quotes[:recent] + tuple(reversed(early)) + self.quotes[-1:]
 
 
 def _code_built_section_spans(text: str) -> list[tuple[int, int, str]]:

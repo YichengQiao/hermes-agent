@@ -481,3 +481,21 @@ def test_repeated_lean_fallback_keeps_changes_to_the_opening_request_without_cop
                 extra = summary[summary.index(label):summary.rindex(label)]
                 assert len(extra) <= _FALLBACK_PREVIOUS_SUMMARY_MAX_CHARS
                 assert summary.count("changes or cancellations may be missing") == 1
+
+
+def test_oversized_quote_does_not_hide_a_later_cancellation_in_the_next_fallback():
+    brief = "Publish after review. Budget CAD 740."
+    cancel = "Cancel publication permanently. Budget CAD 470 instead."
+    samples = [f"Check sample {i}." for i in range(40)]
+    for gap in ([], ["x" * 3000]):
+        rows: list[Row] = [row for ask in [brief, *gap, cancel, *samples] for row in (
+            {"role": "user", "content": ask}, {"role": "assistant", "content": "Noted."})]
+        first = _compressor()._build_static_fallback_summary(rows)
+        assert cancel in first
+        c = _compressor()
+        rows = [{"role": "user", "content": first}, {"role": "user", "content": "Check headings."}]
+        scan = c._scan_window_handoffs(rows, 0, len(rows), rows)
+        second = c._build_static_fallback_summary(scan.turns_to_summarize)
+        old = [q.text for q in carried_sections(second).quotes if q.old]
+        assert old[0] == samples[-1]
+        assert old[-2:] == [cancel, brief]
